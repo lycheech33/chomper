@@ -272,20 +272,20 @@ class SystemModuleFixer:
                 self.fixup_protocol_struct(symbol.value)
 
     def fixup_method_list(self, address: int):
-        struct_addr = self.relocate_reference(address)
-        if not struct_addr:
+        list_addr = self.relocate_reference(address)
+        if not list_addr:
             return
 
-        flag = self.emu.read_u32(struct_addr)
-        count = self.emu.read_u32(struct_addr + 4)
+        flag = self.emu.read_u32(list_addr)
+        count = self.emu.read_u32(list_addr + 4)
 
         # Clear isFixedUp and isUniqued flags
         flag = flag & (~0x3)
-        self.emu.write_u32(struct_addr, flag)
+        self.emu.write_u32(list_addr, flag)
 
         if flag < 0x80000000:
             for index in range(count):
-                method_ptr = struct_addr + 8 + index * 24
+                method_ptr = list_addr + 8 + index * 24
 
                 # Fixup method SEL
                 self.relocate_reference(method_ptr)
@@ -297,41 +297,56 @@ class SystemModuleFixer:
                 self.relocate_reference(method_ptr + 16)
         else:
             for index in range(count):
-                sel_offset_ptr = struct_addr + 8 + index * 12
+                sel_offset_ptr = list_addr + 8 + index * 12
                 sel_offset = self.emu.read_u32(sel_offset_ptr)
 
                 # Fixup method SEL
                 self.relocate_reference(sel_offset_ptr + sel_offset)
 
     def fixup_ivar_list(self, address: int):
-        struct_addr = self.relocate_reference(address)
-        if not struct_addr:
+        list_addr = self.relocate_reference(address)
+        if not list_addr:
             return
 
-        count = self.emu.read_u32(struct_addr + 4)
+        count = self.emu.read_u32(list_addr + 4)
 
         for index in range(count):
-            variable_offset = struct_addr + 8 + index * 32
+            variable_ptr = list_addr + 8 + index * 32
 
             # offset
-            self.relocate_reference(variable_offset)
+            self.relocate_reference(variable_ptr)
             # name
-            self.relocate_reference(variable_offset + 8)
+            self.relocate_reference(variable_ptr + 8)
             # typeEncoding
-            self.relocate_reference(variable_offset + 16)
+            self.relocate_reference(variable_ptr + 16)
 
-    def fixup_protocol_list(self, address: int):
-        struct_addr = self.relocate_reference(address)
-        if not struct_addr:
+    def fixup_property_list(self, address: int):
+        list_addr = self.relocate_reference(address)
+        if not list_addr:
             return
 
-        count = self.emu.read_u64(struct_addr)
+        count = self.emu.read_u32(list_addr + 4)
 
         for index in range(count):
-            protocol_offset = struct_addr + 8 + index * 8
-            protocol_address = self.relocate_reference(protocol_offset)
+            property_ptr = list_addr + 8 + index * 16
 
-            self.relocate_reference(protocol_address + 8)
+            # name
+            self.relocate_reference(property_ptr)
+            # attributes
+            self.relocate_reference(property_ptr + 8)
+
+    def fixup_protocol_list(self, address: int):
+        list_addr = self.relocate_reference(address)
+        if not list_addr:
+            return
+
+        count = self.emu.read_u64(list_addr)
+
+        for index in range(count):
+            protocol_ptr = list_addr + 8 + index * 8
+            protocol_addr = self.relocate_reference(protocol_ptr)
+
+            self.relocate_reference(protocol_addr + 8)
 
     def fixup_extra_objc_reference(self, address: int) -> bool:
         """Resolve a class reference through the pre-optimized class struct."""
@@ -411,6 +426,9 @@ class SystemModuleFixer:
 
         # Instance variables
         self.fixup_ivar_list(class_data_addr + 48)
+
+        # Instance properties
+        self.fixup_property_list(class_data_addr + 64)
 
     def fixup_protocol_method_types(
         self,
@@ -523,6 +541,12 @@ class SystemModuleFixer:
         # Protocols
         self.fixup_protocol_list(address + 32)
 
+        # Instance properties
+        self.fixup_property_list(address + 40)
+
+        # Class properties
+        self.fixup_property_list(address + 48)
+
     def fixup_cstring_section(self):
         cstring = self._module_binary.get_section("__cstring")
         if not cstring or not cstring.content:
@@ -621,6 +645,7 @@ class SystemModuleFixer:
             ("__DATA_DIRTY", "__common"),
             ("__DATA_DIRTY", "__data"),
             ("__TEXT", "__const"),
+            ("__TEXT", "__cstring"),
             ("__TEXT", "__swift5_typeref"),
         )
 

@@ -220,8 +220,8 @@ class ObjcClass(ObjcType):
     def get_property(self, name: str) -> ObjcProperty:
         return self._get_by_name("_class_getProperty", name, ObjcProperty)
 
-    def get_property_list(self) -> List[ObjcIvar]:
-        return self._copy_list("_class_copyPropertyList", ObjcIvar)
+    def get_property_list(self) -> List[ObjcProperty]:
+        return self._copy_list("_class_copyPropertyList", ObjcProperty)
 
     def get_class_method(self, sel_name: str) -> ObjcMethod:
         sel = self._runtime.selector(sel_name)

@@ -27,8 +27,17 @@ def aligned(x: int, n: int) -> int:
 def to_signed(value: int, size: int = 8) -> int:
     """Convert an unsigned integer to signed."""
     nbits = size * 8
+    mask = (1 << nbits) - 1
+
+    if value < 0:
+        return value
+
+    if value > mask:
+        value &= mask
+
     if value >= (1 << (nbits - 1)):
         return value - (1 << nbits)
+
     return value
 
 

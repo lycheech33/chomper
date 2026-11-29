@@ -17,8 +17,9 @@ from chomper.loader import BaseLoader
 from chomper.exceptions import SystemOperationFailed
 from chomper.feature import Feature
 from chomper.log import get_logger
-from chomper.utils import log_call, safe_join, struct_to_bytes, to_signed
+from chomper.utils import log_call, read_struct, safe_join, struct_to_bytes
 
+from .abi import PosixConst, PosixStructs
 from .device import DeviceFile
 from .error import SyscallError
 from .file import FileProperty, FdEntry, FileEntry, DirEntry, DeviceEntry, SocketEntry
@@ -38,38 +39,25 @@ class PosixOs(ABC):
     Args:
         emu: The emulator instance.
         rootfs_path: As the root directory of the mapping file system.
+        const: The platform ABI constant module
+        structs: The platform ABI structure module.
     """
 
     FD_START_VALUE = 1
     FD_MAX_NUM = 10000
 
-    AT_FDCWD: int
-
-    AF_UNIX = 1
-    AF_INET = 2
-    AF_INET6 = 30
-
-    SOCK_STREAM = 1
-
-    IPPROTO_IP = 0
-    IPPROTO_ICMP = 1
-    IPPROTO_TCP = 6
-
-    SHUT_RD = 0
-    SHUT_WR = 1
-    SHUT_RDWR = 2
-
-    F_GETFL = 3
-    F_GETLK = 7
-    F_SETLK = 8
-    F_GETPATH = 50
-
-    F_UNLCK = 2
-
-    def __init__(self, emu: Chomper, rootfs_path: Optional[str] = None):
+    def __init__(
+        self,
+        emu: Chomper,
+        const: PosixConst,
+        structs: PosixStructs,
+        rootfs_path: Optional[str] = None,
+    ):
         self.emu = emu
         self.logger = get_logger(__name__)
 
+        self.const = const
+        self.structs = structs
         self.rootfs_path = rootfs_path
 
         # Current working directory
@@ -109,7 +97,7 @@ class PosixOs(ABC):
         )
 
         # Mapping files
-        self._mapping_files: Dict[int, str] = {}
+        self._mapping_files: Dict[int, Optional[Tuple[str, int, int]]] = {}
 
         self._file_properties: List[FileProperty] = []
 
@@ -214,7 +202,8 @@ class PosixOs(ABC):
 
     def forward_path(self, src_path: str, dst_path: str):
         """Forward all access from `src_path` to `dst_path`."""
-        self._path_map[src_path] = os.path.abspath(dst_path)
+        resolved_path = self._resolve_link(src_path)
+        self._path_map[resolved_path] = os.path.abspath(dst_path)
 
     def set_symbolic_link(self, src_path: str, dst_path: str):
         """Set a symbolic link to specified path."""
@@ -250,6 +239,11 @@ class PosixOs(ABC):
 
         entry = self._fds.get_as(fd, entry_cls)
         if entry is None:
+            if self._fds.validate(fd) and entry_cls is DirEntry:
+                raise SystemOperationFailed(
+                    f"Not a directory: {fd}", SyscallError.ENOTDIR
+                )
+
             raise SystemOperationFailed(
                 f"Bad file descriptor: {fd}", SyscallError.EBADF
             )
@@ -265,7 +259,7 @@ class PosixOs(ABC):
         """Returns the full path constructed by combining with `dir_fd`."""
         if path.startswith("/"):
             return path
-        elif dir_fd == to_signed(self.AT_FDCWD, size=4):
+        elif dir_fd == self.const.AT_FDCWD:
             return posixpath.join(self._working_dir, path)
         else:
             entry = self._get_fd_entry(dir_fd, DirEntry)
@@ -304,12 +298,6 @@ class PosixOs(ABC):
 
         return buffer
 
-    def _make_stat(self, st: Optional[os.stat_result]) -> ctypes.Structure:
-        raise NotImplementedError
-
-    def _make_statfs(self, path: str) -> ctypes.Structure:
-        raise NotImplementedError
-
     def _get_file_property(self, path: str) -> Optional[FileProperty]:
         for prop in self._file_properties:
             if path == prop.path:
@@ -323,6 +311,11 @@ class PosixOs(ABC):
         return None
 
     def add_file_property(self, prop: FileProperty):
+        for index, item in enumerate(self._file_properties):
+            if item.path == prop.path:
+                self._file_properties[index] = prop
+                return
+
         self._file_properties.append(prop)
 
     def _check_dir_writeable(self, path: str):
@@ -402,11 +395,23 @@ class PosixOs(ABC):
 
     def _access(self, path: str, mode: int) -> bool:
         real_path = self._get_real_path(path)
-        return os.access(real_path, mode)
+
+        mode_map = {
+            self.const.R_OK: os.R_OK,
+            self.const.W_OK: os.W_OK,
+            self.const.X_OK: os.X_OK,
+        }
+
+        host_mode = 0
+        for guest_bit, host_bit in mode_map.items():
+            if mode & guest_bit:
+                host_mode |= host_bit
+
+        return os.access(real_path, host_mode)
 
     def _stat(self, path: str) -> bytes:
         real_path = self._get_real_path(path)
-        st = self._make_stat(os.stat(real_path))
+        st = self.structs.stat.from_stat_result(os.stat(real_path))
         return struct_to_bytes(st)
 
     def _rename(self, old: str, new: str):
@@ -423,7 +428,7 @@ class PosixOs(ABC):
                     os.close(entry.real_fd)
 
         try:
-            os.rename(real_old, real_new)
+            os.replace(real_old, real_new)
         except PermissionError:
             shutil.copy(real_old, real_new)
 
@@ -565,10 +570,10 @@ class PosixOs(ABC):
         if isinstance(entry, DirEntry):
             return self._stat(entry.path)
         elif isinstance(entry, DeviceEntry):
-            st = self._make_stat(None)
+            st = self.structs.stat.from_device(entry)
             return struct_to_bytes(st)
         elif isinstance(entry, FileEntry):
-            st = self._make_stat(os.fstat(entry.real_fd))
+            st = self.structs.stat.from_stat_result(os.fstat(entry.real_fd))
             return struct_to_bytes(st)
         else:
             return b""
@@ -584,14 +589,14 @@ class PosixOs(ABC):
 
     @log_call
     def statfs(self, path: str) -> bytes:
-        st = self._make_statfs(path)
+        st = self.structs.statfs.from_path(self.emu, path)
         return struct_to_bytes(st)
 
     @log_call
     def fstatfs(self, fd: int) -> bytes:
         entry = self._get_fd_entry(fd)
 
-        st = self._make_statfs(entry.path)
+        st = self.structs.statfs.from_path(self.emu, entry.path)
         return struct_to_bytes(st)
 
     @log_call
@@ -742,22 +747,22 @@ class PosixOs(ABC):
             self.raise_permission_denied()
 
         domain_map = {
-            self.AF_INET: socket.AF_INET,
-            self.AF_INET6: socket.AF_INET6,
+            self.const.AF_INET: socket.AF_INET,
+            self.const.AF_INET6: socket.AF_INET6,
         }
 
         type_map = {
-            self.SOCK_STREAM: socket.SOCK_STREAM,
+            self.const.SOCK_STREAM: socket.SOCK_STREAM,
         }
 
         protocol_map = {
-            self.IPPROTO_IP: socket.IPPROTO_IP,
-            self.IPPROTO_ICMP: socket.IPPROTO_ICMP,
-            self.IPPROTO_TCP: socket.IPPROTO_TCP,
+            self.const.IPPROTO_IP: socket.IPPROTO_IP,
+            self.const.IPPROTO_ICMP: socket.IPPROTO_ICMP,
+            self.const.IPPROTO_TCP: socket.IPPROTO_TCP,
         }
 
         # Unix sockets
-        if domain == self.AF_UNIX:
+        if domain == self.const.AF_UNIX:
             return self._new_fd(SocketEntry())
 
         if (
@@ -767,11 +772,11 @@ class PosixOs(ABC):
         ):
             return -1
 
-        domain = domain_map[domain]
-        sock_type = type_map[sock_type]
-        protocol = protocol_map[protocol]
+        host_domain = domain_map[domain]
+        host_sock_type = type_map[sock_type]
+        host_protocol = protocol_map[protocol]
 
-        sock = socket.socket(domain, sock_type, protocol)
+        sock = socket.socket(host_domain, host_sock_type, host_protocol)
 
         return self._new_fd(SocketEntry(sock=sock))
 
@@ -800,17 +805,19 @@ class PosixOs(ABC):
 
         entry = self._get_fd_entry(sock, SocketEntry)
 
-        family = self.emu.read_u8(address + 1)
-        if family == self.AF_UNIX:
+        family = read_struct(
+            self.emu, address, self.structs.sockaddr  # type: ignore[type-var]
+        ).sa_family
+        if family == self.const.AF_UNIX:
             path = self.emu.read_string(address + 2)
             if path == "/var/run/mDNSResponder":
                 entry.family = family
                 entry.path = path
                 return 0
-        elif family in (self.AF_INET, self.AF_INET6):
+        elif family in (self.const.AF_INET, self.const.AF_INET6):
             entry.family = family
 
-            if family == self.AF_INET6:
+            if family == self.const.AF_INET6:
                 host, port = self._read_inet64_host(address)
             else:
                 host, port = self._read_inet_host(address)
@@ -819,7 +826,7 @@ class PosixOs(ABC):
                 f"Establishing socket connection: host={host}, port={port}"
             )
 
-            entry.inner_sock.connect((host, port))
+            entry.connect((host, port))
 
             return 0
         else:
@@ -834,11 +841,13 @@ class PosixOs(ABC):
 
         entry = self._get_fd_entry(sock, SocketEntry)
 
-        family = self.emu.read_u8(address + 1)
-        if family in (self.AF_INET, self.AF_INET6):
+        family = read_struct(
+            self.emu, address, self.structs.sockaddr  # type: ignore[type-var]
+        ).sa_family
+        if family in (self.const.AF_INET, self.const.AF_INET6):
             entry.family = family
 
-            if family == self.AF_INET6:
+            if family == self.const.AF_INET6:
                 host, port = self._read_inet64_host(address)
             else:
                 host, port = self._read_inet_host(address)
@@ -862,6 +871,40 @@ class PosixOs(ABC):
         entry.inner_sock.listen(backlog)
 
         return 0
+
+    @log_call
+    def accept(self, sock: int, address: int, address_len: int) -> int:
+        if not Feature.SOCKET_ENABLED:
+            self.raise_permission_denied()
+
+        entry = self._get_fd_entry(sock, SocketEntry)
+
+        peer_sock, peer_address = entry.accept()
+
+        new_sock = self._new_fd(
+            SocketEntry(
+                sock=peer_sock,
+                family=entry.family,
+                blocking=entry.blocking,
+            )
+        )
+
+        if address and address_len:
+            if len(peer_address) == 2:
+                result = struct_to_bytes(
+                    self.structs.sockaddr_in.from_endpoint(
+                        self.emu, peer_address[0], peer_address[1]
+                    )
+                )
+
+                buf_size = self.emu.read_u32(address_len)
+                self.emu.write_bytes(address, result[:buf_size])
+                self.emu.write_u32(address_len, len(result))
+            else:
+                # IPv6 sockaddr not supported yet
+                self.emu.write_u32(address_len, 0)
+
+        return new_sock
 
     @log_call
     def socketpair(
@@ -890,6 +933,30 @@ class PosixOs(ABC):
         option_value: int,
         option_len: int,
     ) -> int:
+        if not Feature.SOCKET_ENABLED:
+            self.raise_permission_denied()
+
+        if level == self.const.SOL_SOCKET and option_name in (
+            self.const.SO_RCVTIMEO,
+            self.const.SO_SNDTIMEO,
+        ):
+            entry = self._get_fd_entry(sock, SocketEntry)
+
+            if option_name == self.const.SO_RCVTIMEO:
+                timeout = entry.recv_timeout
+            else:
+                timeout = entry.send_timeout
+
+            if timeout is None:
+                seconds, microseconds = 0, 0
+            else:
+                seconds = int(timeout)
+                microseconds = int((timeout - seconds) * 1_000_000)
+
+            st = self.structs.timeval.from_seconds(seconds, microseconds)
+            self.emu.write_bytes(option_value, struct_to_bytes(st))
+            self.emu.write_u32(option_len, ctypes.sizeof(st))
+
         return 0
 
     @log_call
@@ -901,6 +968,31 @@ class PosixOs(ABC):
         option_value: int,
         option_len: int,
     ) -> int:
+        if not Feature.SOCKET_ENABLED:
+            self.raise_permission_denied()
+
+        if level == self.const.SOL_SOCKET and option_name in (
+            self.const.SO_RCVTIMEO,
+            self.const.SO_SNDTIMEO,
+        ):
+            entry = self._get_fd_entry(sock, SocketEntry)
+
+            if option_len < 16:
+                raise SystemOperationFailed("Invalid argument", SyscallError.EINVAL)
+
+            seconds = self.emu.read_s64(option_value)
+            microseconds = self.emu.read_s32(option_value + 8)
+
+            if seconds == 0 and microseconds == 0:
+                timeout = None
+            else:
+                timeout = seconds + microseconds / 1_000_000
+
+            if option_name == self.const.SO_RCVTIMEO:
+                entry.recv_timeout = timeout
+            else:
+                entry.send_timeout = timeout
+
         return 0
 
     @log_call
@@ -919,33 +1011,79 @@ class PosixOs(ABC):
         entry = self._get_fd_entry(sock, SocketEntry)
         data = self.emu.read_bytes(buffer, length)
 
-        if entry.family == self.AF_UNIX:
+        if entry.family == self.const.AF_UNIX:
             return len(data)
 
-        entry.inner_sock.send(data)
-
-        return len(data)
+        return entry.write(data)
 
     @log_call
     def sendmsg(self, sock: int, buffer: int, flags: int) -> int:
         if not Feature.SOCKET_ENABLED:
             self.raise_permission_denied()
 
-        msg_iov = self.emu.read_pointer(buffer + 16)
-        msg_iovlen = self.emu.read_s64(buffer + 24)
+        entry = self._get_fd_entry(sock, SocketEntry)
 
-        result = 0
+        msg_iov = self.emu.read_pointer(buffer + 16)
+        msg_iovlen = self.emu.read_u32(buffer + 24)
+
+        data = bytearray()
 
         for index in range(msg_iovlen):
-            offset = msg_iov + index * 48
+            offset = msg_iov + index * 16
 
-            # iov_base = self.emu.read_pointer(offset)
+            iov_base = self.emu.read_pointer(offset)
             iov_len = self.emu.read_u64(offset + 8)
 
-            # data = self.emu.read_bytes(iov_base, index)
-            result += iov_len
+            data += self.emu.read_bytes(iov_base, iov_len)
 
-        return result
+        if entry.family == self.const.AF_UNIX:
+            return len(data)
+
+        return entry.write(bytes(data))
+
+    @log_call
+    def recvmsg(self, sock: int, buffer: int, flags: int) -> int:
+        if not Feature.SOCKET_ENABLED:
+            self.raise_permission_denied()
+
+        entry = self._get_fd_entry(sock, SocketEntry)
+
+        if entry.family == self.const.AF_UNIX:
+            return 0
+
+        msg_iov = self.emu.read_pointer(buffer + 16)
+        msg_iovlen = self.emu.read_u32(buffer + 24)
+
+        length = 0
+
+        for index in range(msg_iovlen):
+            length += self.emu.read_u64(msg_iov + index * 16 + 8)
+
+        recv_flags = 0
+
+        if flags & self.const.MSG_PEEK:
+            recv_flags |= socket.MSG_PEEK
+
+        recv_bytes = entry.read(length, recv_flags)
+
+        offset = 0
+
+        for index in range(msg_iovlen):
+            if offset >= len(recv_bytes):
+                break
+
+            iov_offset = msg_iov + index * 16
+            iov_base = self.emu.read_pointer(iov_offset)
+            iov_len = self.emu.read_u64(iov_offset + 8)
+
+            chunk = recv_bytes[offset : offset + iov_len]
+            self.emu.write_bytes(iov_base, chunk)
+
+            offset += len(chunk)
+
+        self.emu.write_u32(buffer + 44, 0)
+
+        return len(recv_bytes)
 
     @log_call
     def recvfrom(
@@ -962,10 +1100,15 @@ class PosixOs(ABC):
 
         entry = self._get_fd_entry(sock, SocketEntry)
 
-        if entry.family == self.AF_UNIX:
+        if entry.family == self.const.AF_UNIX:
             return 0
 
-        recv_bytes = entry.inner_sock.recv(length)
+        recv_flags = 0
+
+        if flags & self.const.MSG_PEEK:
+            recv_flags |= socket.MSG_PEEK
+
+        recv_bytes = entry.read(length, recv_flags)
         self.emu.write_bytes(buffer, recv_bytes)
 
         return len(recv_bytes)
@@ -1032,9 +1175,9 @@ class PosixOs(ABC):
             self.raise_permission_denied()
 
         shut_map = {
-            self.SHUT_RD: socket.SHUT_RD,
-            self.SHUT_WR: socket.SHUT_WR,
-            self.SHUT_RDWR: socket.SHUT_RDWR,
+            self.const.SHUT_RD: socket.SHUT_RD,
+            self.const.SHUT_WR: socket.SHUT_WR,
+            self.const.SHUT_RDWR: socket.SHUT_RDWR,
         }
 
         entry = self._get_fd_entry(sock, SocketEntry)
@@ -1044,50 +1187,71 @@ class PosixOs(ABC):
 
         entry.inner_sock.shutdown(shut_map[how])
 
-    def _make_sockaddr_in(self, address: str, port: int) -> ctypes.Structure:
-        raise NotImplementedError
-
     @log_call
-    def getpeername(self, sock: int) -> bytes:
+    def getpeername(self, sock: int, address: int, address_len: int) -> int:
         if not Feature.SOCKET_ENABLED:
             self.raise_permission_denied()
 
         entry = self._get_fd_entry(sock, SocketEntry)
 
-        address, port = entry.inner_sock.getpeername()
-        st = self._make_sockaddr_in(address, port)
+        host, port = entry.inner_sock.getpeername()
+        result = struct_to_bytes(
+            self.structs.sockaddr_in.from_endpoint(self.emu, host, port)
+        )
 
-        return struct_to_bytes(st)
+        if address and result:
+            buf_size = self.emu.read_u32(address_len) if address_len else len(result)
+            self.emu.write_bytes(address, result[:buf_size])
+
+        if address_len:
+            self.emu.write_u32(address_len, len(result))
+
+        return 0
 
     @log_call
-    def getsockname(self, sock: int) -> bytes:
+    def getsockname(self, sock: int, address: int, address_len: int) -> int:
         if not Feature.SOCKET_ENABLED:
             self.raise_permission_denied()
 
         entry = self._get_fd_entry(sock, SocketEntry)
 
-        address, port = entry.inner_sock.getsockname()
-        st = self._make_sockaddr_in(address, port)
+        host, port = entry.inner_sock.getsockname()
+        result = struct_to_bytes(
+            self.structs.sockaddr_in.from_endpoint(self.emu, host, port)
+        )
 
-        return struct_to_bytes(st)
+        if address and result:
+            buf_size = self.emu.read_u32(address_len) if address_len else len(result)
+            self.emu.write_bytes(address, result[:buf_size])
 
-    def _make_flock(self, lock_type: int) -> ctypes.Structure:
-        raise NotImplementedError
+        if address_len:
+            self.emu.write_u32(address_len, len(result))
+
+        return 0
 
     @log_call
     def fcntl(self, fd: int, cmd: int, arg: int) -> int:
-        if cmd == self.F_GETFL:
+        if cmd == self.const.F_GETFL:
             if fd in (self._stdin_fd,):
-                return os.O_RDONLY
+                return self.const.O_RDONLY
             elif fd in (self._stdout_fd, self._stderr_fd):
-                return os.O_WRONLY
-            return os.O_RDWR
-        elif cmd == self.F_GETLK:
-            st = self._make_flock(self.F_UNLCK)
+                return self.const.O_WRONLY
+
+            socket_entry = self._fds.get_as(fd, SocketEntry)
+            if socket_entry is not None and not socket_entry.blocking:
+                return self.const.O_RDWR | self.const.O_NONBLOCK
+
+            return self.const.O_RDWR
+        elif cmd == self.const.F_SETFL:
+            socket_entry = self._fds.get_as(fd, SocketEntry)
+            if socket_entry is not None:
+                socket_entry.blocking = not bool(arg & self.const.O_NONBLOCK)
+        elif cmd == self.const.F_GETLK:
+            st = self.structs.flock.from_lock_type(self.const.F_UNLCK)
             self.emu.write_bytes(arg, struct_to_bytes(st))
-        elif cmd == self.F_SETLK:
+        elif cmd == self.const.F_SETLK:
             pass
-        elif cmd == self.F_GETPATH:
+        elif cmd == self.const.F_GETPATH:
             entry = self._get_fd_entry(fd)
             if entry.path:
                 self.emu.write_string(arg, entry.path)
@@ -1132,19 +1296,32 @@ class PosixOs(ABC):
         if fd != -1:
             entry = self._get_fd_entry(fd)
 
-            chunk_size = 1024 * 1024
-            chunks = []
+            pos = entry.seek(0, os.SEEK_CUR)
 
-            while True:
-                chunk = self.read(fd, chunk_size)
-                if not chunk:
-                    break
-                chunks.append(chunk)
+            try:
+                entry.seek(offset, os.SEEK_SET)
+
+                remaining = length
+                chunks = []
+
+                while remaining > 0:
+                    chunk = entry.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        break
+
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+            finally:
+                entry.seek(pos, os.SEEK_SET)
 
             content = b"".join(chunks)
-            self.emu.write_bytes(addr, content[offset:])
+            if len(content) < length:
+                content += bytes(length - len(content))
 
-            self._mapping_files[addr] = entry.path
+            self.emu.write_bytes(addr, content[:length])
+            self._mapping_files[addr] = (entry.path, length, offset)
+        else:
+            self._mapping_files[addr] = None
 
         return addr
 
@@ -1165,13 +1342,28 @@ class PosixOs(ABC):
                 f"Invalid address: {hex(addr)}", SyscallError.EINVAL
             )
 
-        path = self._mapping_files[addr]
+        mapping = self._mapping_files[addr]
+        if mapping is None:
+            # Skip write-back for anonymous mappings
+            return
+
+        path, mapped_length, offset = mapping
+        if length > mapped_length:
+            raise SystemOperationFailed(
+                f"Invalid length: {length}", SyscallError.EINVAL
+            )
+
         real_path = self._get_real_path(path)
+
+        self._check_dir_writeable(path)
 
         data = self.emu.read_bytes(addr, length)
 
-        with open(real_path, "wb") as f:
-            f.write(data)
+        with open(real_path, "r+b") as f:
+            file_size = f.seek(0, os.SEEK_END)
+
+            f.seek(offset)
+            f.write(data[: max(0, file_size - offset)])
 
     @log_call
     def mlock(self, addr: int, length: int):
