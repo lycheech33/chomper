@@ -1,4 +1,11 @@
 import ctypes
+import os
+import socket
+import sys
+
+from chomper.os.posix.abi import PosixStructs
+
+from . import const
 
 
 class Timespec(ctypes.Structure):
@@ -205,6 +212,15 @@ class SockaddrIn(ctypes.Structure):
         ("sin_zero", ctypes.c_char * 8),
     ]
 
+    @classmethod
+    def from_endpoint(cls, emu, address: str, port: int) -> "SockaddrIn":
+        return cls(
+            sin_len=ctypes.sizeof(cls),
+            sin_family=emu.os.const.AF_INET,
+            sin_port=socket.htons(port),
+            sin_addr=int.from_bytes(socket.inet_aton(address), "little"),
+        )
+
 
 # netinet6/in6.h
 
@@ -237,6 +253,10 @@ class Timeval(ctypes.Structure):
         ("tv_sec", ctypes.c_int64),
         ("tv_usec", ctypes.c_int32),
     ]
+
+    @classmethod
+    def from_seconds(cls, seconds: int, microseconds: int) -> "Timeval":
+        return cls(tv_sec=seconds, tv_usec=microseconds)
 
     def to_seconds(self) -> float:
         return float(self.tv_sec) + float(self.tv_usec) / 1e6
@@ -309,6 +329,16 @@ class Flock(ctypes.Structure):
         ("l_type", ctypes.c_int16),
         ("l_whence", ctypes.c_int16),
     ]
+
+    @classmethod
+    def from_lock_type(cls, lock_type: int) -> "Flock":
+        return cls(
+            l_start=0,
+            l_len=0,
+            l_pid=0,
+            l_type=lock_type,
+            l_whence=0,
+        )
 
 
 # sys/proc_info.h
@@ -409,6 +439,8 @@ class Rlimit(ctypes.Structure):
 
 
 class Sockaddr(ctypes.Structure):
+    sa_family: int
+
     _fields_ = [
         ("sa_len", ctypes.c_uint8),
         ("sa_family", ctypes.c_uint8),
@@ -417,6 +449,84 @@ class Sockaddr(ctypes.Structure):
 
 
 # sys/stat.h
+
+
+class Stat(ctypes.Structure):
+    _fields_ = [
+        ("st_dev", ctypes.c_int32),
+        ("st_ino", ctypes.c_uint64),
+        ("st_mode", ctypes.c_uint16),
+        ("st_nlink", ctypes.c_uint16),
+        ("st_uid", ctypes.c_uint32),
+        ("st_gid", ctypes.c_uint32),
+        ("st_rdev", ctypes.c_int32),
+        ("st_atimespec", Timespec),
+        ("st_mtimespec", Timespec),
+        ("st_ctimespec", Timespec),
+        ("st_size", ctypes.c_int64),
+        ("st_blocks", ctypes.c_int64),
+        ("st_blksize", ctypes.c_int32),
+        ("st_flags", ctypes.c_uint32),
+        ("st_gen", ctypes.c_uint32),
+        ("st_lspare", ctypes.c_int32),
+        ("st_qspare", ctypes.c_int64 * 2),
+    ]
+
+    @classmethod
+    def from_stat_result(cls, st: os.stat_result) -> "Stat":
+        if sys.platform == "win32":
+            block_size = 4096
+
+            rdev = 0
+            blocks = st.st_size // (block_size // 8) + 1
+            blksize = block_size
+        else:
+            rdev = st.st_rdev
+            blocks = st.st_blocks
+            blksize = st.st_blksize
+
+        if sys.platform == "darwin":
+            flags = st.st_flags
+        else:
+            flags = 0
+
+        return cls(
+            st_dev=st.st_dev,
+            st_ino=st.st_ino,
+            st_mode=st.st_mode,
+            st_nlink=st.st_nlink,
+            st_uid=st.st_uid,
+            st_gid=st.st_gid,
+            st_rdev=rdev,
+            st_atimespec=Timespec.from_time_ns(st.st_atime_ns),
+            st_mtimespec=Timespec.from_time_ns(st.st_mtime_ns),
+            st_ctimespec=Timespec.from_time_ns(st.st_ctime_ns),
+            st_size=st.st_size,
+            st_blocks=blocks,
+            st_blksize=blksize,
+            st_flags=flags,
+        )
+
+    @classmethod
+    def from_device(cls, entry) -> "Stat":
+        empty = Timespec.from_time_ns(0)
+
+        return cls(
+            st_dev=0,
+            st_ino=0,
+            st_mode=0x2000,
+            st_nlink=0,
+            st_uid=0,
+            st_gid=0,
+            st_rdev=0,
+            st_atimespec=empty,
+            st_mtimespec=empty,
+            st_ctimespec=empty,
+            st_size=0,
+            st_blocks=0,
+            st_blksize=0,
+            st_flags=0,
+        )
 
 
 class Stat64(ctypes.Structure):
@@ -440,6 +550,72 @@ class Stat64(ctypes.Structure):
         ("st_lspare", ctypes.c_int32),
         ("st_qspare", ctypes.c_int64 * 2),
     ]
+
+    @classmethod
+    def from_stat_result(cls, st: os.stat_result) -> "Stat64":
+        if sys.platform == "win32":
+            block_size = 4096
+
+            rdev = 0
+            blocks = st.st_size // (block_size // 8) + 1
+            blksize = block_size
+        else:
+            rdev = st.st_rdev
+            blocks = st.st_blocks
+            blksize = st.st_blksize
+
+        if sys.platform == "darwin":
+            flags = st.st_flags
+        else:
+            flags = 0
+
+        atime = Timespec.from_time_ns(st.st_atime_ns)
+        mtime = Timespec.from_time_ns(st.st_mtime_ns)
+        ctime = Timespec.from_time_ns(st.st_ctime_ns)
+
+        if sys.platform == "darwin":
+            birthtime = Timespec.from_time_ns(int(st.st_birthtime * 10**9))
+        else:
+            birthtime = Timespec.from_time_ns(st.st_ctime_ns)
+
+        return cls(
+            st_dev=st.st_dev,
+            st_mode=st.st_mode,
+            st_nlink=st.st_nlink,
+            st_ino=st.st_ino,
+            st_uid=st.st_uid,
+            st_gid=st.st_gid,
+            st_rdev=rdev,
+            st_atimespec=atime,
+            st_mtimespec=mtime,
+            st_ctimespec=ctime,
+            st_birthtimespec=birthtime,
+            st_size=st.st_size,
+            st_blocks=blocks,
+            st_blksize=blksize,
+            st_flags=flags,
+        )
+
+    @classmethod
+    def from_device(cls, entry) -> "Stat64":
+        empty = Timespec.from_time_ns(0)
+
+        return cls(
+            st_dev=0,
+            st_mode=0x2000,
+            st_nlink=0,
+            st_ino=0,
+            st_uid=0,
+            st_gid=0,
+            st_rdev=0,
+            st_atimespec=empty,
+            st_mtimespec=empty,
+            st_ctimespec=empty,
+            st_size=0,
+            st_blocks=0,
+            st_blksize=0,
+            st_flags=0,
+        )
 
 
 # sys/mount.h
@@ -465,6 +641,45 @@ class Statfs64(ctypes.Structure):
         ("f_flags_ext", ctypes.c_uint32),
         ("f_reserved", ctypes.c_uint32 * 7),
     ]
+
+    @classmethod
+    def from_path(cls, emu, path: str) -> "Statfs64":
+        dev = (1 << 24) | 7  # makedev(major=1, minor=7)
+        fsid = Fsid(val=(dev, 24))
+
+        blocks = 31218501
+        bfree = blocks * 95 // 100
+        reserve = blocks * 10 // 100
+        bavail = bfree - reserve
+
+        files = blocks * 40
+        ffree = files * 99 // 100
+
+        return cls(
+            f_bsize=4096,
+            f_iosize=1 << 20,
+            f_blocks=blocks,
+            f_bfree=bfree,
+            f_bavail=bavail,
+            f_files=files,
+            f_ffree=ffree,
+            f_fsid=fsid,
+            f_owner=0,
+            f_type=24,
+            f_flags=(
+                const.MNT_LOCAL
+                | const.MNT_ROOTFS
+                | const.MNT_DOVOLFS
+                | const.MNT_JOURNALED
+                | const.MNT_MULTILABEL
+                | const.MNT_NOATIME
+            ),
+            f_fssubtype=0,
+            f_fstypename=b"apfs",
+            f_mntonname=b"/",
+            f_mntfromname=b"com.apple.os.update-%s@/dev/disk0s1s1"
+            % emu.ios_os.boot_hash.encode("utf-8"),
+        )
 
 
 # sys/statvfs.h
@@ -743,3 +958,13 @@ class VmStatistics64(ctypes.Structure):
         ("internal_page_count", ctypes.c_uint32),
         ("total_uncompressed_pages_in_compressor", ctypes.c_uint64),
     ]
+
+
+ios_structs = PosixStructs(
+    stat=Stat,
+    statfs=Statfs64,
+    sockaddr=Sockaddr,
+    sockaddr_in=SockaddrIn,
+    flock=Flock,
+    timeval=Timeval,
+)

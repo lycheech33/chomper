@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import socket
 from typing import Callable
 
 from chomper.exceptions import SystemOperationFailed, ProgramTerminated
@@ -21,11 +22,14 @@ SYSCALL_ERRORS = {
     SyscallError.ENOTDIR: (const.ENOTDIR, "ENOTDIR"),
     SyscallError.EINVAL: (const.EINVAL, "EINVAL"),
     SyscallError.EMFILE: (const.EMFILE, "EMFILE"),
+    SyscallError.ETIMEDOUT: (const.ETIMEDOUT, "ETIMEDOUT"),
+    SyscallError.EAGAIN: (const.EAGAIN, "EAGAIN"),
 }
 
 
 SYSCALL_NAMES = {
     const.NR_GETCWD: "NR_getcwd",
+    const.NR_DUP: "NR_dup",
     const.NR_FCNTL: "NR_fcntl",
     const.NR_IOCTL: "NR_ioctl",
     const.NR_MKDIRAT: "NR_mkdirat",
@@ -33,6 +37,8 @@ SYSCALL_NAMES = {
     const.NR_SYMLINKAT: "NR_symlinkat",
     const.NR_LINKAT: "NR_linkat",
     const.NR_RENAMEAT: "NR_renameat",
+    const.NR_TRUNCATE: "NR_truncate",
+    const.NR_FTRUNCATE: "NR_ftruncate",
     const.NR_FACCESSAT: "NR_faccessat",
     const.NR_CHDIR: "NR_chdir",
     const.NR_FCHDIR: "NR_fchdir",
@@ -49,6 +55,7 @@ SYSCALL_NAMES = {
     const.NR_READV: "NR_readv",
     const.NR_WRITEV: "NR_writev",
     const.NR_PREAD64: "NR_pread64",
+    const.NR_PWRITE64: "NR_pwrite64",
     const.NR_PREADV64: "NR_preadv64",
     const.NR_READLINKAT: "NR_readlinkat",
     const.NR_FSTATAT: "NR_fstatat",
@@ -62,15 +69,37 @@ SYSCALL_NAMES = {
     const.NR_CLOCK_NANOSLEEP: "NR_clock_nanosleep",
     const.NR_SETRESGID: "NR_setresgid",
     const.NR_GETPGID: "NR_getpgid",
+    const.NR_UMASK: "NR_umask",
     const.NR_PRCTL: "NR_prctl",
     const.NR_GETTIMEOFDAY: "NR_gettimeofday",
     const.NR_GETPID: "NR_getpid",
     const.NR_GETPPID: "NR_getppid",
     const.NR_GETUID: "NR_getuid",
     const.NR_GETEUID: "NR_geteuid",
+    const.NR_GETGID: "NR_getgid",
     const.NR_GETEGID: "NR_getegid",
+    const.NR_SOCKET: "NR_socket",
+    const.NR_SOCKETPAIR: "NR_socketpair",
+    const.NR_BIND: "NR_bind",
+    const.NR_LISTEN: "NR_listen",
+    const.NR_ACCEPT: "NR_accept",
+    const.NR_CONNECT: "NR_connect",
+    const.NR_GETSOCKNAME: "NR_getsockname",
+    const.NR_GETPEERNAME: "NR_getpeername",
+    const.NR_SENDTO: "NR_sendto",
+    const.NR_RECVFROM: "NR_recvfrom",
+    const.NR_SETSOCKOPT: "NR_setsockopt",
+    const.NR_GETSOCKOPT: "NR_getsockopt",
+    const.NR_SHUTDOWN: "NR_shutdown",
+    const.NR_SENDMSG: "NR_sendmsg",
+    const.NR_RECVMSG: "NR_recvmsg",
     const.NR_MUNMAP: "NR_munmap",
     const.NR_MMAP: "NR_mmap",
+    const.NR_MSYNC: "NR_msync",
+    const.NR_MLOCK: "NR_mlock",
+    const.NR_MUNLOCK: "NR_munlock",
+    const.NR_MLOCKALL: "NR_mlockall",
+    const.NR_ACCEPT4: "NR_accept4",
     const.NR_CLOCK_ADJTIME: "NR_clock_adjtime",
 }
 
@@ -83,6 +112,7 @@ class AndroidSyscallHandler(BaseSyscallHandler):
 
         handlers = {
             const.NR_GETCWD: self._handle_nr_getcwd,
+            const.NR_DUP: self._handle_nr_dup,
             const.NR_FCNTL: self._handle_nr_fcntl,
             const.NR_IOCTL: self._handle_nr_ioctl,
             const.NR_MKDIRAT: self._handle_nr_mkdirat,
@@ -90,6 +120,8 @@ class AndroidSyscallHandler(BaseSyscallHandler):
             const.NR_SYMLINKAT: self._handle_nr_symlinkat,
             const.NR_LINKAT: self._handle_nr_linkat,
             const.NR_RENAMEAT: self._handle_nr_renameat,
+            const.NR_TRUNCATE: self._handle_nr_truncate,
+            const.NR_FTRUNCATE: self._handle_nr_ftruncate,
             const.NR_FACCESSAT: self._handle_nr_faccessat,
             const.NR_CHDIR: self._handle_nr_chdir,
             const.NR_FCHDIR: self._handle_nr_fchdir,
@@ -106,6 +138,7 @@ class AndroidSyscallHandler(BaseSyscallHandler):
             const.NR_READV: self._handle_nr_readv,
             const.NR_WRITEV: self._handle_nr_writev,
             const.NR_PREAD64: self._handle_nr_pread64,
+            const.NR_PWRITE64: self._handle_nr_pwrite64,
             const.NR_PREADV64: self._handle_nr_preadv64,
             const.NR_READLINKAT: self._handle_nr_readlinkat,
             const.NR_FSTATAT: self._handle_nr_fstatat,
@@ -119,15 +152,37 @@ class AndroidSyscallHandler(BaseSyscallHandler):
             const.NR_CLOCK_NANOSLEEP: self._handle_nr_clock_nanosleep,
             const.NR_SETRESGID: self._handle_nr_setresgid,
             const.NR_GETPGID: self._handle_nr_getpgid,
+            const.NR_UMASK: self._handle_nr_umask,
             const.NR_PRCTL: self._handle_nr_prctl,
             const.NR_GETTIMEOFDAY: self._handle_nr_gettimeofday,
             const.NR_GETPID: self._handle_nr_getpid,
             const.NR_GETPPID: self._handle_nr_getppid,
             const.NR_GETUID: self._handle_nr_getuid,
             const.NR_GETEUID: self._handle_nr_geteuid,
+            const.NR_GETGID: self._handle_nr_getgid,
             const.NR_GETEGID: self._handle_nr_getegid,
+            const.NR_SOCKET: self._handle_nr_socket,
+            const.NR_SOCKETPAIR: self._handle_nr_socketpair,
+            const.NR_BIND: self._handle_nr_bind,
+            const.NR_LISTEN: self._handle_nr_listen,
+            const.NR_ACCEPT: self._handle_nr_accept,
+            const.NR_CONNECT: self._handle_nr_connect,
+            const.NR_GETSOCKNAME: self._handle_nr_getsockname,
+            const.NR_GETPEERNAME: self._handle_nr_getpeername,
+            const.NR_SENDTO: self._handle_nr_sendto,
+            const.NR_RECVFROM: self._handle_nr_recvfrom,
+            const.NR_SETSOCKOPT: self._handle_nr_setsockopt,
+            const.NR_GETSOCKOPT: self._handle_nr_getsockopt,
+            const.NR_SHUTDOWN: self._handle_nr_shutdown,
+            const.NR_SENDMSG: self._handle_nr_sendmsg,
+            const.NR_RECVMSG: self._handle_nr_recvmsg,
             const.NR_MUNMAP: self._handle_nr_munmap,
             const.NR_MMAP: self._handle_nr_mmap,
+            const.NR_MSYNC: self._handle_nr_msync,
+            const.NR_MLOCK: self._handle_nr_mlock,
+            const.NR_MUNLOCK: self._handle_nr_munlock,
+            const.NR_MLOCKALL: self._handle_nr_mlockall,
+            const.NR_ACCEPT4: self._handle_nr_accept4,
             const.NR_CLOCK_ADJTIME: self._handle_nr_clock_adjtime,
         }
 
@@ -146,6 +201,8 @@ class AndroidSyscallHandler(BaseSyscallHandler):
             error_type = SyscallError.EEXIST
         except UnicodeDecodeError:
             error_type = SyscallError.EPERM
+        except (BlockingIOError, socket.timeout):
+            error_type = SyscallError.EAGAIN
         except OSError:
             error_type = SyscallError.EINVAL
         except SystemOperationFailed as e:
@@ -165,6 +222,11 @@ class AndroidSyscallHandler(BaseSyscallHandler):
         self.emu.write_string(buf, self.emu.os.getcwd())
 
         return 0
+
+    def _handle_nr_dup(self):
+        fd = self.emu.get_arg(0)
+
+        return self.emu.os.dup(fd)
 
     def _handle_nr_fcntl(self):
         fd = self.emu.get_arg(0)
@@ -234,6 +296,22 @@ class AndroidSyscallHandler(BaseSyscallHandler):
         new = self.emu.read_string(self.emu.get_arg(3))
 
         self.emu.os.renameat(src_fd, old, dst_fd, new)
+
+        return 0
+
+    def _handle_nr_truncate(self):
+        path = self.emu.read_string(self.emu.get_arg(0))
+        length = self.emu.get_arg(1)
+
+        self.emu.os.truncate(path, length)
+
+        return 0
+
+    def _handle_nr_ftruncate(self):
+        fd = self.emu.get_arg(0)
+        length = self.emu.get_arg(1)
+
+        self.emu.os.ftruncate(fd, length)
 
         return 0
 
@@ -409,6 +487,14 @@ class AndroidSyscallHandler(BaseSyscallHandler):
 
         return len(data)
 
+    def _handle_nr_pwrite64(self):
+        fd = self.emu.get_arg(0)
+        buf = self.emu.get_arg(1)
+        size = self.emu.get_arg(2)
+        offset = to_signed(self.emu.get_arg(3), 8)
+
+        return self.emu.os.pwrite(fd, buf, size, offset)
+
     def _handle_nr_preadv64(self):
         fd = self.emu.get_arg(0)
         iov = self.emu.get_arg(1)
@@ -516,6 +602,11 @@ class AndroidSyscallHandler(BaseSyscallHandler):
 
         return 1
 
+    def _handle_nr_umask(self):
+        mask = self.emu.get_arg(0)
+
+        return self.emu.os.umask(mask)
+
     @staticmethod
     def _handle_nr_prctl():
         return 0
@@ -541,9 +632,147 @@ class AndroidSyscallHandler(BaseSyscallHandler):
     def _handle_nr_geteuid(self):
         return self.emu.os.getuid()
 
+    def _handle_nr_getgid(self):
+        return self.emu.os.getgid()
+
     @staticmethod
     def _handle_nr_getegid():
         return 1
+
+    def _handle_nr_socket(self):
+        domain = self.emu.get_arg(0)
+        sock_type = self.emu.get_arg(1)
+        protocol = self.emu.get_arg(2)
+
+        return self.emu.os.socket(domain, sock_type, protocol)
+
+    def _handle_nr_socketpair(self):
+        domain = self.emu.get_arg(0)
+        sock_type = self.emu.get_arg(1)
+        protocol = self.emu.get_arg(2)
+        socket_vector = self.emu.get_arg(3)
+
+        result = self.emu.os.socketpair(domain, sock_type, protocol)
+        if not result:
+            return -1
+
+        self.emu.write_s32(socket_vector, result[0])
+        self.emu.write_s32(socket_vector + 4, result[1])
+
+        return 0
+
+    def _handle_nr_bind(self):
+        sock = self.emu.get_arg(0)
+        address = self.emu.get_arg(1)
+        address_len = self.emu.get_arg(2)
+
+        return self.emu.os.bind(sock, address, address_len)
+
+    def _handle_nr_listen(self):
+        sock = self.emu.get_arg(0)
+        backlog = self.emu.get_arg(1)
+
+        return self.emu.os.listen(sock, backlog)
+
+    def _handle_nr_accept(self):
+        sock = self.emu.get_arg(0)
+        address = self.emu.get_arg(1)
+        address_len = self.emu.get_arg(2)
+
+        return self.emu.os.accept(sock, address, address_len)
+
+    def _handle_nr_connect(self):
+        sock = self.emu.get_arg(0)
+        address = self.emu.get_arg(1)
+        address_len = self.emu.get_arg(2)
+
+        return self.emu.os.connect(sock, address, address_len)
+
+    def _handle_nr_getsockname(self):
+        sock = self.emu.get_arg(0)
+        address = self.emu.get_arg(1)
+        address_len = self.emu.get_arg(2)
+
+        return self.emu.os.getsockname(sock, address, address_len)
+
+    def _handle_nr_getpeername(self):
+        sock = self.emu.get_arg(0)
+        address = self.emu.get_arg(1)
+        address_len = self.emu.get_arg(2)
+
+        return self.emu.os.getpeername(sock, address, address_len)
+
+    def _handle_nr_sendto(self):
+        sock = self.emu.get_arg(0)
+        buffer = self.emu.get_arg(1)
+        length = self.emu.get_arg(2)
+        flags = self.emu.get_arg(3)
+        dest_addr = self.emu.get_arg(4)
+        dest_len = self.emu.get_arg(5)
+
+        return self.emu.os.sendto(sock, buffer, length, flags, dest_addr, dest_len)
+
+    def _handle_nr_recvfrom(self):
+        sock = self.emu.get_arg(0)
+        buffer = self.emu.get_arg(1)
+        length = self.emu.get_arg(2)
+        flags = self.emu.get_arg(3)
+        address = self.emu.get_arg(4)
+        address_len = self.emu.get_arg(5)
+
+        return self.emu.os.recvfrom(sock, buffer, length, flags, address, address_len)
+
+    def _handle_nr_setsockopt(self):
+        sock = self.emu.get_arg(0)
+        level = self.emu.get_arg(1)
+        option_name = self.emu.get_arg(2)
+        option_value = self.emu.get_arg(3)
+        option_len = self.emu.get_arg(4)
+
+        return self.emu.os.setsockopt(
+            sock,
+            level,
+            option_name,
+            option_value,
+            option_len,
+        )
+
+    def _handle_nr_getsockopt(self):
+        sock = self.emu.get_arg(0)
+        level = self.emu.get_arg(1)
+        option_name = self.emu.get_arg(2)
+        option_value = self.emu.get_arg(3)
+        option_len = self.emu.get_arg(4)
+
+        return self.emu.os.getsockopt(
+            sock,
+            level,
+            option_name,
+            option_value,
+            option_len,
+        )
+
+    def _handle_nr_shutdown(self):
+        sock = self.emu.get_arg(0)
+        how = self.emu.get_arg(1)
+
+        self.emu.os.shutdown(sock, how)
+
+        return 0
+
+    def _handle_nr_sendmsg(self):
+        sock = self.emu.get_arg(0)
+        buffer = self.emu.get_arg(1)
+        flags = self.emu.get_arg(2)
+
+        return self.emu.os.sendmsg(sock, buffer, flags)
+
+    def _handle_nr_recvmsg(self):
+        sock = self.emu.get_arg(0)
+        buffer = self.emu.get_arg(1)
+        flags = self.emu.get_arg(2)
+
+        return self.emu.os.recvmsg(sock, buffer, flags)
 
     def _handle_nr_munmap(self):
         addr = self.emu.get_arg(0)
@@ -558,6 +787,44 @@ class AndroidSyscallHandler(BaseSyscallHandler):
         offset = self.emu.get_arg(5)
 
         return self.emu.os.mmap(length, fd, offset)
+
+    def _handle_nr_msync(self):
+        addr = self.emu.get_arg(0)
+        length = self.emu.get_arg(1)
+
+        self.emu.os.msync(addr, length)
+
+        return 0
+
+    def _handle_nr_mlock(self):
+        addr = self.emu.get_arg(0)
+        length = self.emu.get_arg(1)
+
+        self.emu.os.mlock(addr, length)
+
+        return 0
+
+    def _handle_nr_munlock(self):
+        addr = self.emu.get_arg(0)
+        length = self.emu.get_arg(1)
+
+        self.emu.os.munlock(addr, length)
+
+        return 0
+
+    def _handle_nr_mlockall(self):
+        flags = self.emu.get_arg(0)
+
+        self.emu.os.mlockall(flags)
+
+        return 0
+
+    def _handle_nr_accept4(self):
+        sock = self.emu.get_arg(0)
+        address = self.emu.get_arg(1)
+        address_len = self.emu.get_arg(2)
+
+        return self.emu.os.accept(sock, address, address_len)
 
     @staticmethod
     def _handle_nr_clock_adjtime():

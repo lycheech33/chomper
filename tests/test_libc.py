@@ -577,9 +577,9 @@ def test_link(request, emu_name):
         call_symbol(
             emu,
             "linkat",
-            emu.os.AT_FDCWD,
+            emu.os.const.AT_FDCWD,
             src_str,
-            emu.os.AT_FDCWD,
+            emu.os.const.AT_FDCWD,
             dst2_str,
             0,
         )

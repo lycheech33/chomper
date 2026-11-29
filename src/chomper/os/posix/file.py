@@ -1,7 +1,7 @@
 import os
 import socket
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional, Tuple
 
 from chomper.exceptions import SystemOperationFailed
 
@@ -102,16 +102,41 @@ class SocketEntry(FdEntry):
     family: int = 0
     path: str = ""
 
+    blocking: bool = True
+
+    recv_timeout: Optional[float] = None
+    send_timeout: Optional[float] = None
+
     @property
     def inner_sock(self) -> socket.socket:
         if self.sock is None:
             raise self._unsupported_error("socket")
         return self.sock
 
-    def read(self, size: int) -> bytes:
-        return self.inner_sock.recv(size)
+    def _set_timeout(self, timeout: Optional[float]):
+        if not self.blocking:
+            timeout = 0.0
+
+        self.inner_sock.settimeout(timeout)
+
+    def connect(self, address: Tuple[str, int]):
+        self._set_timeout(None)
+
+        self.inner_sock.connect(address)
+
+    def accept(self) -> Tuple[socket.socket, Any]:
+        self._set_timeout(None)
+
+        return self.inner_sock.accept()
+
+    def read(self, size: int, flags: int = 0) -> bytes:
+        self._set_timeout(self.recv_timeout)
+
+        return self.inner_sock.recv(size, flags)
 
     def write(self, data: bytes) -> int:
+        self._set_timeout(self.send_timeout)
+
         return self.inner_sock.send(data)
 
     def close(self):

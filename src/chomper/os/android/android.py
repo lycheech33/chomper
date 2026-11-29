@@ -3,7 +3,7 @@ import os
 import random
 import sys
 import time
-from typing import Optional
+from typing import Dict, Optional
 
 from chomper.arch import arm64_arch
 from chomper.const import TLS_ADDRESS
@@ -13,10 +13,11 @@ from chomper.os.posix import FileProperty, PosixOs
 from chomper.os.posix.device import NullDevice, RandomDevice, UrandomDevice
 from chomper.os.posix.error import SyscallError
 from chomper.os.posix.file import DirEntry
-from chomper.utils import log_call, struct_to_bytes, to_unsigned
+from chomper.utils import log_call, struct_to_bytes
 
+from . import const
 from .hooks import get_hooks
-from .structs import Dirent, Stat64, Timespec
+from .structs import Dirent, Timespec, android_structs
 from .syscall import AndroidSyscallHandler
 
 
@@ -38,10 +39,8 @@ FILE_PROPERTIES = [
 class AndroidOs(PosixOs):
     """Provide Android environment."""
 
-    AT_FDCWD = to_unsigned(-100, size=4)
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, emu, rootfs_path: Optional[str] = None):
+        super().__init__(emu, const, android_structs, rootfs_path)
 
         self._loader = ELFLoader(self.emu)
         self._syscall_handler = AndroidSyscallHandler(self.emu)
@@ -50,8 +49,7 @@ class AndroidOs(PosixOs):
 
         self._pid = random.randint(1000, 2000)
 
-        # Used by `getdents`
-        self._dir_read_offset = {}
+        self._dir_read_offset: Dict[int, int] = {}
 
     @property
     def loader(self) -> ELFLoader:
@@ -96,57 +94,6 @@ class AndroidOs(PosixOs):
             _flags |= os.O_BINARY
 
         return _flags
-
-    def _make_stat(self, st: Optional[os.stat_result]) -> ctypes.Structure:
-        if st is None:
-            empty = Timespec.from_time_ns(0)
-
-            return Stat64(
-                st_dev=0,
-                st_ino=0,
-                st_mode=0x2000,
-                st_nlink=0,
-                st_uid=0,
-                st_gid=0,
-                st_rdev=0,
-                st_size=0,
-                st_blksize=0,
-                st_blocks=0,
-                st_atim=empty,
-                st_mtim=empty,
-                st_ctim=empty,
-            )
-
-        if sys.platform == "win32":
-            block_size = 4096
-
-            rdev = 0
-            blocks = st.st_size // (block_size // 8) + 1
-            blksize = block_size
-        else:
-            rdev = st.st_rdev
-            blocks = st.st_blocks
-            blksize = st.st_blksize
-
-        atime = Timespec.from_time_ns(st.st_atime_ns)
-        mtime = Timespec.from_time_ns(st.st_mtime_ns)
-        ctime = Timespec.from_time_ns(st.st_ctime_ns)
-
-        return Stat64(
-            st_dev=st.st_dev,
-            st_ino=st.st_ino,
-            st_mode=st.st_mode,
-            st_nlink=st.st_nlink,
-            st_uid=st.st_uid,
-            st_gid=st.st_gid,
-            st_rdev=rdev,
-            st_size=st.st_size,
-            st_blksize=blksize,
-            st_blocks=blocks,
-            st_atim=atime,
-            st_mtim=mtime,
-            st_ctim=ctime,
-        )
 
     def getuid(self) -> int:
         return self._uid

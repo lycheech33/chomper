@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import os
 import random
+import socket
 import time
 from typing import Callable
 
@@ -38,6 +39,7 @@ SYSCALL_ERRORS = {
     SyscallError.ETIMEDOUT: (const.ETIMEDOUT, "ETIMEDOUT"),
     SyscallError.ENOATTR: (const.ENOATTR, "ENOATTR"),
     SyscallError.EAGAIN: (const.EAGAIN, "EAGAIN"),
+    SyscallError.ERANGE: (const.ERANGE, "ERANGE"),
 }
 
 SYSCALL_NAMES = {
@@ -59,8 +61,10 @@ SYSCALL_NAMES = {
     const.SYS_GETUID: "SYS_getuid",
     const.SYS_GETEUID: "SYS_geteuid",
     const.SYS_PTRACE: "SYS_ptrace",
+    const.SYS_RECVMSG: "SYS_recvmsg",
     const.SYS_SENDMSG: "SYS_sendmsg",
     const.SYS_RECVFROM: "SYS_recvfrom",
+    const.SYS_ACCEPT: "SYS_accept",
     const.SYS_GETPEERNAME: "SYS_getpeername",
     const.SYS_GETSOCKNAME: "SYS_getsockname",
     const.SYS_ACCESS: "SYS_access",
@@ -163,6 +167,7 @@ SYSCALL_NAMES = {
     const.SYS_SEM_TRYWAIT: "SYS_sem_trywait",
     const.SYS_SEM_POST: "SYS_sem_post",
     const.SYS_SYSCTLBYNAME: "SYS_sysctlbyname",
+    const.SYS_ACCESS_EXTENDED: "SYS_access_extended",
     const.SYS_GETTID: "SYS_gettid",
     const.SYS_IDENTITYSVC: "SYS_identitysvc",
     const.SYS_PSYNCH_MUTEXWAIT: "SYS_psynch_mutexwait",
@@ -176,6 +181,9 @@ SYSCALL_NAMES = {
     const.SYS_SEMWAIT_SIGNAL: "SYS_semwait_signal",
     const.SYS_PROC_INFO: "SYS_proc_info",
     const.SYS_SENDFILE: "SYS_sendfile",
+    const.SYS_STAT: "SYS_stat",
+    const.SYS_FSTAT: "SYS_fstat",
+    const.SYS_LSTAT: "SYS_lstat",
     const.SYS_STAT64: "SYS_stat64",
     const.SYS_FSTAT64: "SYS_fstat64",
     const.SYS_LSTAT64: "SYS_lstat64",
@@ -198,8 +206,10 @@ SYSCALL_NAMES = {
     const.SYS_WRITE_NOCANCEL: "SYS_write_nocancel",
     const.SYS_OPEN_NOCANCEL: "SYS_open_nocancel",
     const.SYS_CLOSE_NOCANCEL: "SYS_close_nocancel",
+    const.SYS_RECVMSG_NOCANCEL: "SYS_recvmsg_nocancel",
     const.SYS_SENDMSG_NOCANCEL: "SYS_sendmsg_nocancel",
     const.SYS_RECVFROM_NOCANCEL: "SYS_recvfrom_nocancel",
+    const.SYS_ACCEPT_NOCANCEL: "SYS_accept_nocancel",
     const.SYS_FCNTL_NOCANCEL: "SYS_fcntl_nocancel",
     const.SYS_SELECT_NOCANCEL: "SYS_select_nocancel",
     const.SYS_FSYNC_NOCANCEL: "SYS_fsync_nocancel",
@@ -212,6 +222,8 @@ SYSCALL_NAMES = {
     const.SYS_SEMWAIT_SIGNAL_NOCANCEL: "SYS_semwait_signal_nocancel",
     const.SYS_GUARDED_OPEN_NP: "SYS_guarded_open_np",
     const.SYS_GUARDED_CLOSE_NP: "SYS_guarded_close_np",
+    const.SYS_CONNECTX: "SYS_connectx",
+    const.SYS_DISCONNECTX: "SYS_disconnectx",
     const.SYS_GETATTRLISTBULK: "SYS_getattrlistbulk",
     const.SYS_CLONEFILEAT: "SYS_clonefileat",
     const.SYS_OPENAT: "SYS_openat",
@@ -312,11 +324,14 @@ class IosSyscallHandler(BaseSyscallHandler):
             const.SYS_GETUID: self._handle_sys_getuid,
             const.SYS_GETEUID: self._handle_sys_geteuid,
             const.SYS_PTRACE: self._handle_sys_ptrace,
+            const.SYS_RECVMSG: self._handle_sys_recvmsg,
             const.SYS_SENDMSG: self._handle_sys_sendmsg,
             const.SYS_RECVFROM: self._handle_sys_recvfrom,
+            const.SYS_ACCEPT: self._handle_sys_accept,
             const.SYS_GETPEERNAME: self._handle_sys_getpeername,
             const.SYS_GETSOCKNAME: self._handle_sys_getsockname,
             const.SYS_ACCESS: self._handle_sys_access,
+            const.SYS_ACCESS_EXTENDED: self._handle_sys_access_extended,
             const.SYS_CHFLAGS: self._handle_sys_chflags,
             const.SYS_FCHFLAGS: self._handle_sys_fchflags,
             const.SYS_KILL: self._handle_sys_kill,
@@ -429,6 +444,9 @@ class IosSyscallHandler(BaseSyscallHandler):
             const.SYS_SEMWAIT_SIGNAL: self._handle_sys_semwait_signal,
             const.SYS_PROC_INFO: self._handle_sys_proc_info,
             const.SYS_SENDFILE: self._handle_sys_sendfile,
+            const.SYS_STAT: self._handle_sys_stat,
+            const.SYS_FSTAT: self._handle_sys_fstat,
+            const.SYS_LSTAT: self._handle_sys_lstat,
             const.SYS_STAT64: self._handle_sys_stat64,
             const.SYS_FSTAT64: self._handle_sys_fstat64,
             const.SYS_LSTAT64: self._handle_sys_lstat64,
@@ -451,8 +469,10 @@ class IosSyscallHandler(BaseSyscallHandler):
             const.SYS_WRITE_NOCANCEL: self._handle_sys_write,
             const.SYS_OPEN_NOCANCEL: self._handle_sys_open,
             const.SYS_CLOSE_NOCANCEL: self._handle_sys_close,
+            const.SYS_RECVMSG_NOCANCEL: self._handle_sys_recvmsg,
             const.SYS_SENDMSG_NOCANCEL: self._handle_sys_sendmsg,
             const.SYS_RECVFROM_NOCANCEL: self._handle_sys_recvfrom,
+            const.SYS_ACCEPT_NOCANCEL: self._handle_sys_accept,
             const.SYS_FCNTL_NOCANCEL: self._handle_sys_fcntl,
             const.SYS_SELECT_NOCANCEL: self._handle_sys_select,
             const.SYS_FSYNC_NOCANCEL: self._handle_sys_fsync,
@@ -465,6 +485,8 @@ class IosSyscallHandler(BaseSyscallHandler):
             const.SYS_SEMWAIT_SIGNAL_NOCANCEL: self._handle_sys_semwait_signal,
             const.SYS_GUARDED_OPEN_NP: self._handle_sys_guarded_open_np,
             const.SYS_GUARDED_CLOSE_NP: self._handle_sys_guarded_close_np,
+            const.SYS_CONNECTX: self._handle_sys_connectx,
+            const.SYS_DISCONNECTX: self._handle_sys_disconnectx,
             const.SYS_GETATTRLISTBULK: self._handle_sys_getattrlistbulk,
             const.SYS_CLONEFILEAT: self._handle_sys_clonefileat,
             const.SYS_OPENAT: self._handle_sys_openat,
@@ -541,6 +563,8 @@ class IosSyscallHandler(BaseSyscallHandler):
             error_type = SyscallError.EEXIST
         except UnicodeDecodeError:
             error_type = SyscallError.EPERM
+        except (BlockingIOError, socket.timeout):
+            error_type = SyscallError.EAGAIN
         except OSError:
             error_type = SyscallError.EINVAL
         except SystemOperationFailed as e:
@@ -674,6 +698,20 @@ class IosSyscallHandler(BaseSyscallHandler):
     def _handle_sys_ptrace():
         return 0
 
+    def _handle_sys_accept(self):
+        sock = self.emu.get_arg(0)
+        address = self.emu.get_arg(1)
+        address_len = self.emu.get_arg(2)
+
+        return self.emu.os.accept(sock, address, address_len)
+
+    def _handle_sys_recvmsg(self):
+        sock = self.emu.get_arg(0)
+        buffer = self.emu.get_arg(1)
+        flags = self.emu.get_arg(2)
+
+        return self.emu.os.recvmsg(sock, buffer, flags)
+
     def _handle_sys_sendmsg(self):
         sock = self.emu.get_arg(0)
         buffer = self.emu.get_arg(1)
@@ -694,22 +732,16 @@ class IosSyscallHandler(BaseSyscallHandler):
     def _handle_sys_getpeername(self):
         sock = self.emu.get_arg(0)
         address = self.emu.get_arg(1)
+        address_len = self.emu.get_arg(2)
 
-        result = self.emu.os.getpeername(sock)
-        if address and result:
-            self.emu.write_bytes(address, result)
-
-        return 0
+        return self.emu.os.getpeername(sock, address, address_len)
 
     def _handle_sys_getsockname(self):
         sock = self.emu.get_arg(0)
         address = self.emu.get_arg(1)
+        address_len = self.emu.get_arg(2)
 
-        result = self.emu.os.getsockname(sock)
-        if address and result:
-            self.emu.write_bytes(address, result)
-
-        return 0
+        return self.emu.os.getsockname(sock, address, address_len)
 
     def _handle_sys_access(self):
         path = self.emu.read_string(self.emu.get_arg(0))
@@ -719,6 +751,13 @@ class IosSyscallHandler(BaseSyscallHandler):
             return -1
 
         return 0
+
+    def _handle_sys_access_extended(self):
+        entries = self.emu.get_arg(0)
+        size = self.emu.get_arg(1)
+        results = self.emu.get_arg(2)
+
+        return self.emu.ios_os.access_extended(entries, size, results)
 
     def _handle_sys_chflags(self):
         self.emu.os.raise_permission_denied()
@@ -1005,6 +1044,34 @@ class IosSyscallHandler(BaseSyscallHandler):
         self.emu.write_s32(socket_vector + 4, result[1])
 
         return 0
+
+    def _handle_sys_connectx(self):
+        sock = self.emu.get_arg(0)
+        endpoints = self.emu.get_arg(1)
+        associd = self.emu.get_arg(2)
+        flags = self.emu.get_arg(3)
+        iov = self.emu.get_arg(4)
+        iovcnt = self.emu.get_arg(5)
+        length = self.emu.get_arg(6)
+        connid = self.emu.get_arg(7)
+
+        return self.emu.ios_os.connectx(
+            sock,
+            endpoints,
+            associd,
+            flags,
+            iov,
+            iovcnt,
+            length,
+            connid,
+        )
+
+    def _handle_sys_disconnectx(self):
+        sock = self.emu.get_arg(0)
+        associd = self.emu.get_arg(1)
+        connid = self.emu.get_arg(2)
+
+        return self.emu.ios_os.disconnectx(sock, associd, connid)
 
     def _handle_sys_mkdir(self):
         path = self.emu.read_string(self.emu.get_arg(0))
@@ -1616,7 +1683,7 @@ class IosSyscallHandler(BaseSyscallHandler):
 
         self.emu.os.sendfile(fd, sock, offset, length_ptr)
 
-    def _handle_sys_stat64(self):
+    def _handle_sys_stat(self):
         path = self.emu.read_string(self.emu.get_arg(0))
         stat = self.emu.get_arg(1)
 
@@ -1624,7 +1691,7 @@ class IosSyscallHandler(BaseSyscallHandler):
 
         return 0
 
-    def _handle_sys_fstat64(self):
+    def _handle_sys_fstat(self):
         fd = self.emu.get_arg(0)
         stat = self.emu.get_arg(1)
 
@@ -1632,11 +1699,35 @@ class IosSyscallHandler(BaseSyscallHandler):
 
         return 0
 
-    def _handle_sys_lstat64(self):
+    def _handle_sys_lstat(self):
         path = self.emu.read_string(self.emu.get_arg(0))
         stat = self.emu.get_arg(1)
 
         self.emu.write_bytes(stat, self.emu.os.lstat(path))
+
+        return 0
+
+    def _handle_sys_stat64(self):
+        path = self.emu.read_string(self.emu.get_arg(0))
+        stat = self.emu.get_arg(1)
+
+        self.emu.write_bytes(stat, self.emu.ios_os.stat64(path))
+
+        return 0
+
+    def _handle_sys_fstat64(self):
+        fd = self.emu.get_arg(0)
+        stat = self.emu.get_arg(1)
+
+        self.emu.write_bytes(stat, self.emu.ios_os.fstat64(fd))
+
+        return 0
+
+    def _handle_sys_lstat64(self):
+        path = self.emu.read_string(self.emu.get_arg(0))
+        stat = self.emu.get_arg(1)
+
+        self.emu.write_bytes(stat, self.emu.ios_os.lstat64(path))
 
         return 0
 
@@ -1794,9 +1885,14 @@ class IosSyscallHandler(BaseSyscallHandler):
 
         return 0
 
-    @staticmethod
-    def _handle_sys_getattrlistbulk():
-        return 0
+    def _handle_sys_getattrlistbulk(self):
+        fd = self.emu.get_arg(0)
+        alist_ptr = self.emu.get_arg(1)
+        buf = self.emu.get_arg(2)
+        buf_size = self.emu.get_arg(3)
+        options = self.emu.get_arg(4)
+
+        return self.emu.ios_os.getattrlistbulk(fd, alist_ptr, buf, buf_size, options)
 
     def _handle_sys_clonefileat(self):
         src_dir_fd = to_signed(self.emu.get_arg(0), 4)
@@ -1860,7 +1956,7 @@ class IosSyscallHandler(BaseSyscallHandler):
         path = self.emu.read_string(self.emu.get_arg(1))
         stat = self.emu.get_arg(2)
 
-        self.emu.write_bytes(stat, self.emu.os.fstatat(dir_fd, path))
+        self.emu.write_bytes(stat, self.emu.ios_os.fstatat64(dir_fd, path))
 
         return 0
 

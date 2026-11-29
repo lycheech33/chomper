@@ -14,3 +14,4 @@ class SyscallError(Enum):
     ETIMEDOUT = 10
     ENOATTR = 11
     EAGAIN = 12
+    ERANGE = 13

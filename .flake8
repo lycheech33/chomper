@@ -2,6 +2,7 @@
 select = B, E, F, W, B9, ISC
 ignore =
     E203
+    E704
     W503
 per-file-ignores =
     src/chomper/__init__.py: F401, F403

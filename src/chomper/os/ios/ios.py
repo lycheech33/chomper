@@ -3,7 +3,6 @@ import os
 import plistlib
 import random
 import shutil
-import socket
 import stat
 import string
 import sys
@@ -22,13 +21,12 @@ from chomper.loader import MachoLoader, Module
 from chomper.os.posix import FileProperty, PosixOs
 from chomper.os.posix.device import NullDevice, RandomDevice, UrandomDevice
 from chomper.os.posix.error import SyscallError
-from chomper.os.posix.file import DirEntry, SocketEntry
+from chomper.os.posix.file import DeviceEntry, DirEntry, FdEntry, FileEntry, SocketEntry
 from chomper.os.posix.handle import HandleManager
 from chomper.utils import (
     log_call,
     int_to_bytes,
     struct_to_bytes,
-    to_unsigned,
     read_struct,
 )
 
@@ -40,13 +38,10 @@ from .mach import MachMsgHandler, MachPortEntry
 from .structs import (
     Attrlist,
     Dirent,
-    Flock,
-    Fsid,
     Kevent,
-    SockaddrIn,
     Stat64,
-    Statfs64,
     Timespec,
+    ios_structs,
 )
 from .syscall import IosSyscallHandler
 from .xpc import XpcMessageHandler
@@ -203,8 +198,6 @@ FILE_PROPERTIES = [
 class IosOs(PosixOs):
     """Provide iOS environment."""
 
-    AT_FDCWD = to_unsigned(-2, size=4)
-
     MACH_PORT_NULL = 0
     MACH_PORT_HOST = 1
     MACH_PORT_TASK = 2
@@ -238,8 +231,8 @@ class IosOs(PosixOs):
         "com.apple.securityd": MACH_PORT_SECURITYD,
     }
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, emu, rootfs_path: Optional[str] = None):
+        super().__init__(emu, const, ios_structs, rootfs_path)
 
         self._loader = MachoLoader(self.emu)
         self._syscall_handler = IosSyscallHandler(self.emu)
@@ -256,11 +249,10 @@ class IosOs(PosixOs):
         self._boot_time_ns = time.time_ns() - random.randint(8, 24) * 3600 * 10**9
 
         self._bundle_path = (
-            f"/private/var/containers/Bundle/Application"
-            f"/{BUNDLE_UUID}"
-            f"/{BUNDLE_EXECUTABLE}.app"
+            f"/var/containers/Bundle/Application"
+            f"/{BUNDLE_UUID}/{BUNDLE_EXECUTABLE}.app"
         )
-        self._data_path = f"/private/var/mobile/Containers/Data/Application/{DATA_UUID}"
+        self._data_path = f"/var/mobile/Containers/Data/Application/{DATA_UUID}"
 
         self._executable_path = f"{self._bundle_path}/{BUNDLE_EXECUTABLE}"
         self._executable_file = ""
@@ -275,7 +267,7 @@ class IosOs(PosixOs):
 
         # Mach semaphore
         self._semaphore_counts: Dict[int, int] = {}
-        self._semaphore_waiters = {}
+        self._semaphore_waiters: Dict[int, List[int]] = {}
 
         # POSIX semaphore
         self._posix_sem_names: Dict[str, int] = {}
@@ -286,7 +278,7 @@ class IosOs(PosixOs):
             max_num=self.MACH_PORT_MAX_NUM,
         )
 
-        self._mach_servers = {}
+        self._mach_servers: Dict[str, int] = {}
 
         # Mach msg
         self._mach_msg_handler = MachMsgHandler(self.emu, self._mach_ports)
@@ -294,8 +286,10 @@ class IosOs(PosixOs):
         # XPC message
         self._xpc_message_handler = XpcMessageHandler(self.emu)
 
-        # keychain
+        # Keychain
         self._sec_items: List[Dict[str, Any]] = []
+
+        self._dir_offsets: Dict[int, int] = {}
 
     @property
     def loader(self) -> MachoLoader:
@@ -308,6 +302,10 @@ class IosOs(PosixOs):
     @property
     def boot_time_ns(self) -> int:
         return self._boot_time_ns
+
+    @property
+    def boot_hash(self) -> str:
+        return self._boot_hash
 
     @property
     def bundle_path(self) -> str:
@@ -329,7 +327,8 @@ class IosOs(PosixOs):
         errno = self.emu.get_symbol("_errno")
         self.emu.write_s32(errno.address, value)
 
-        self.emu.write_s32(self._pthread_errno, value)
+        if self._pthread_errno is not None:
+            self.emu.write_s32(self._pthread_errno, value)
 
     @staticmethod
     def _random_boot_hash() -> str:
@@ -338,7 +337,7 @@ class IosOs(PosixOs):
         )
 
     def _get_main_thread(self) -> int:
-        return self._pthread_ptr
+        return self._pthread_ptr if self._pthread_ptr else 0
 
     @staticmethod
     def _resolve_flags(flags: int) -> int:
@@ -370,128 +369,6 @@ class IosOs(PosixOs):
 
         return _flags
 
-    def _make_stat(self, st: Optional[os.stat_result]) -> ctypes.Structure:
-        if st is None:
-            empty = Timespec.from_time_ns(0)
-
-            return Stat64(
-                st_dev=0,
-                st_mode=0x2000,
-                st_nlink=0,
-                st_ino=0,
-                st_uid=0,
-                st_gid=0,
-                st_rdev=0,
-                st_atimespec=empty,
-                st_mtimespec=empty,
-                st_ctimespec=empty,
-                st_size=0,
-                st_blocks=0,
-                st_blksize=0,
-                st_flags=0,
-            )
-
-        if sys.platform == "win32":
-            block_size = 4096
-
-            rdev = 0
-            blocks = st.st_size // (block_size // 8) + 1
-            blksize = block_size
-        else:
-            rdev = st.st_rdev
-            blocks = st.st_blocks
-            blksize = st.st_blksize
-
-        if sys.platform == "darwin":
-            flags = st.st_flags
-        else:
-            flags = 0
-
-        atime = Timespec.from_time_ns(st.st_atime_ns)
-        mtime = Timespec.from_time_ns(st.st_mtime_ns)
-        ctime = Timespec.from_time_ns(st.st_ctime_ns)
-
-        if sys.platform == "darwin":
-            birthtime = Timespec.from_time_ns(int(st.st_birthtime * 10**9))
-        else:
-            birthtime = Timespec.from_time_ns(st.st_ctime_ns)
-
-        return Stat64(
-            st_dev=st.st_dev,
-            st_mode=st.st_mode,
-            st_nlink=st.st_nlink,
-            st_ino=st.st_ino,
-            st_uid=st.st_uid,
-            st_gid=st.st_gid,
-            st_rdev=rdev,
-            st_atimespec=atime,
-            st_mtimespec=mtime,
-            st_ctimespec=ctime,
-            st_birthtimespec=birthtime,
-            st_size=st.st_size,
-            st_blocks=blocks,
-            st_blksize=blksize,
-            st_flags=flags,
-        )
-
-    def _make_statfs(self, path: str) -> ctypes.Structure:
-        if path:
-            pass
-
-        dev = (1 << 24) | 7  # makedev(major=1, minor=7)
-        fsid = Fsid(val=(dev, 24))
-
-        blocks = 31218501
-        bfree = blocks * 95 // 100
-        reserve = blocks * 10 // 100
-        bavail = bfree - reserve
-
-        files = blocks * 40
-        ffree = files * 99 // 100
-
-        return Statfs64(
-            f_bsize=4096,
-            f_iosize=1 << 20,
-            f_blocks=blocks,
-            f_bfree=bfree,
-            f_bavail=bavail,
-            f_files=files,
-            f_ffree=ffree,
-            f_fsid=fsid,
-            f_owner=0,
-            f_type=24,
-            f_flags=(
-                const.MNT_LOCAL
-                | const.MNT_ROOTFS
-                | const.MNT_DOVOLFS
-                | const.MNT_JOURNALED
-                | const.MNT_MULTILABEL
-                | const.MNT_NOATIME
-            ),
-            f_fssubtype=0,
-            f_fstypename=b"apfs",
-            f_mntonname=b"/",
-            f_mntfromname=b"com.apple.os.update-%s@/dev/disk0s1s1"
-            % self._boot_hash.encode("utf-8"),
-        )
-
-    def _make_sockaddr_in(self, address: str, port: int) -> ctypes.Structure:
-        return SockaddrIn(
-            sin_len=ctypes.sizeof(SockaddrIn),
-            sin_family=self.AF_INET,
-            sin_port=socket.htons(port),
-            sin_addr=int.from_bytes(socket.inet_aton(address), "little"),
-        )
-
-    def _make_flock(self, lock_type: int) -> ctypes.Structure:
-        return Flock(
-            l_start=0,
-            l_len=0,
-            l_pid=0,
-            l_type=lock_type,
-            l_whence=0,
-        )
-
     def getuid(self) -> int:
         return self._uid
 
@@ -508,6 +385,36 @@ class IosOs(PosixOs):
         return self._tid
 
     @log_call
+    def stat64(self, path: str) -> bytes:
+        real_path = self._get_real_path(path)
+        st = Stat64.from_stat_result(os.stat(real_path))
+        return struct_to_bytes(st)
+
+    @log_call
+    def fstat64(self, fd: int) -> bytes:
+        entry = self._get_fd_entry(fd, FdEntry)
+
+        if isinstance(entry, DirEntry):
+            return self.stat64(entry.path)
+        elif isinstance(entry, DeviceEntry):
+            st = Stat64.from_device(entry)
+            return struct_to_bytes(st)
+        elif isinstance(entry, FileEntry):
+            st = Stat64.from_stat_result(os.fstat(entry.real_fd))
+            return struct_to_bytes(st)
+        else:
+            return b""
+
+    @log_call
+    def lstat64(self, path: str) -> bytes:
+        return self.stat64(path)
+
+    @log_call
+    def fstatat64(self, dir_fd: int, path: str) -> bytes:
+        path = self._resolve_dir_fd(dir_fd, path)
+        return self.stat64(path)
+
+    @log_call
     def thread_selfusage(self) -> int:
         uptime_ns = time.time_ns() - self._boot_time_ns
 
@@ -515,18 +422,15 @@ class IosOs(PosixOs):
 
     def _getattrlist(
         self,
-        real_path: str,
         path: str,
         alist_ptr: int,
         buf: int,
         buf_size: int,
     ) -> int:
+        real_path = self._get_real_path(path)
         alist = read_struct(self.emu, alist_ptr, Attrlist)
 
-        try:
-            st = os.stat(real_path)
-        except OSError:
-            return -1
+        st = os.stat(real_path)
 
         if sys.platform == "win32":
             block_size = 4096
@@ -663,24 +567,27 @@ class IosOs(PosixOs):
                 payload[offset : offset + 4] = int_to_bytes(returned, 4)
 
         if buf_size < 4:
-            return -1
+            raise SystemOperationFailed(
+                f"Buffer too small: {buf_size}", SyscallError.ERANGE
+            )
 
         self.emu.write_bytes(buf, bytes(payload[:buf_size]))
+
+        return len(payload)
+
+    @log_call
+    def getattrlist(self, path: str, alist_ptr: int, buf: int, buf_size: int) -> int:
+        self._getattrlist(path, alist_ptr, buf, buf_size)
 
         return 0
 
     @log_call
-    def getattrlist(self, path: str, alist_ptr: int, buf: int, buf_size: int) -> int:
-        real_path = self.emu.os._get_real_path(path)
-
-        return self._getattrlist(real_path, path, alist_ptr, buf, buf_size)
-
-    @log_call
     def fgetattrlist(self, fd: int, alist_ptr: int, buf: int, buf_size: int) -> int:
         entry = self._get_fd_entry(fd)
-        real_path = self._get_real_path(entry.path)
 
-        return self._getattrlist(real_path, entry.path, alist_ptr, buf, buf_size)
+        self._getattrlist(entry.path, alist_ptr, buf, buf_size)
+
+        return 0
 
     def _setattrlistat(self, path: str, alist_ptr: int, buf: int) -> int:
         alist = read_struct(self.emu, alist_ptr, Attrlist)
@@ -714,6 +621,61 @@ class IosOs(PosixOs):
         return self._setattrlistat(entry.path, alist_ptr, buf)
 
     @log_call
+    def getattrlistbulk(
+        self,
+        fd: int,
+        alist_ptr: int,
+        buf: int,
+        buf_size: int,
+        options: int,
+    ) -> int:
+        entry = self._get_fd_entry(fd, DirEntry)
+
+        alist = read_struct(self.emu, alist_ptr, Attrlist)
+        required = const.ATTR_CMN_NAME | const.ATTR_CMN_RETURNED_ATTRS
+
+        if alist.volattr or (alist.commonattr & required) != required:
+            raise SystemOperationFailed("Invalid attribute list", SyscallError.EINVAL)
+
+        real_path = self._get_real_path(entry.path)
+        dir_entries = list(os.scandir(real_path))
+
+        offset = self._dir_offsets.get(fd, 0)
+
+        buf_used = 0
+        count = 0
+
+        while offset < len(dir_entries):
+            child = f"{entry.path.rstrip('/')}/{dir_entries[offset].name}"
+            remaining = buf_size - buf_used
+
+            try:
+                record_size = self._getattrlist(
+                    child, alist_ptr, buf + buf_used, remaining
+                )
+            except OSError:
+                offset += 1
+                continue
+            except SystemOperationFailed:
+                break
+
+            if record_size > remaining:
+                break
+
+            buf_used += record_size
+            offset += 1
+            count += 1
+
+        if count == 0 and offset < len(dir_entries):
+            raise SystemOperationFailed(
+                f"Buffer too small: {buf_size}", SyscallError.ERANGE
+            )
+
+        self._dir_offsets[fd] = offset
+
+        return count
+
+    @log_call
     def getdirentries(self, fd: int, offset: int) -> Optional[bytes]:
         entry = self._get_fd_entry(fd)
 
@@ -727,16 +689,22 @@ class IosOs(PosixOs):
             return None
 
         dir_entry = dir_entries[offset]
+        name = dir_entry.name.encode("utf-8")
 
         st = Dirent(
             d_ino=dir_entry.inode(),
             d_seekoff=0,
             d_reclen=ctypes.sizeof(Dirent),
-            d_namlen=len(dir_entry.name),
+            d_namlen=len(name),
             d_type=(4 if dir_entry.is_dir() else 0),
-            d_name=dir_entry.name.encode("utf-8"),
+            d_name=name,
         )
         return struct_to_bytes(st)
+
+    def _close(self, fd: int):
+        self._dir_offsets.pop(fd, None)
+
+        super()._close(fd)
 
     def _clonefile(self, src_path: str, dst_path: str):
         real_src_path = self._get_real_path(src_path)
@@ -827,6 +795,33 @@ class IosOs(PosixOs):
             sent += off
 
     @log_call
+    def access_extended(self, entries: int, size: int, results: int) -> int:
+        desc_size = 16
+
+        count = min((size - 2) // desc_size, 100)
+        index = 0
+
+        while index < count:
+            offset = self.emu.read_u32(entries + index * desc_size)
+            if offset:
+                count = min(count, offset // desc_size)
+
+            index += 1
+
+        result = 0
+
+        for index in range(count):
+            offset = self.emu.read_u32(entries + index * desc_size)
+
+            if offset:
+                path = self.emu.read_string(entries + offset)
+                result = 0 if self._access(path, const.F_OK) else const.ENOENT
+
+            self.emu.write_u32(results + index * 4, result)
+
+        return 0
+
+    @log_call
     def kqueue(self) -> int:
         return self._new_fd(KQueueEntry())
 
@@ -870,6 +865,24 @@ class IosOs(PosixOs):
         flags: int,
         timeout: int,
     ) -> int:
+        return -1
+
+    @log_call
+    def connectx(
+        self,
+        sock: int,
+        endpoints: int,
+        associd: int,
+        flags: int,
+        iov: int,
+        iovcnt: int,
+        length: int,
+        connid: int,
+    ) -> int:
+        return -1
+
+    @log_call
+    def disconnectx(self, sock: int, associd: int, connid: int) -> int:
         return -1
 
     def _getxattr(
@@ -1288,14 +1301,24 @@ class IosOs(PosixOs):
         self.forward_path(self._bundle_path, local_bundle_path)
 
         # Setting bundle dir permissions
-        file_prop = FileProperty(
-            path=self._bundle_path,
+        bundle_dir_prop = FileProperty(
+            path=self._resolve_link(self._bundle_path),
             is_dir=True,
             readable=True,
             writeable=True,
             executable=True,
         )
-        self.add_file_property(file_prop)
+        self.add_file_property(bundle_dir_prop)
+
+        # Setting data dir permissions
+        data_dir_prop = FileProperty(
+            path=self._resolve_link(self._data_path),
+            is_dir=True,
+            readable=True,
+            writeable=True,
+            executable=True,
+        )
+        self.add_file_property(data_dir_prop)
 
     def set_executable_file(self, path: str):
         """Set program path and name to global variables while forwarding
