@@ -1,5 +1,6 @@
 import os
 import socket
+from abc import ABC
 from dataclasses import dataclass
 from typing import Any, Optional, Tuple
 
@@ -18,8 +19,13 @@ class FileProperty:
     executable: bool
 
 
-class FdEntry:
-    path: str
+class OpenFileDescription(ABC):
+    def __init__(self, path: str = "", blocking: bool = True):
+        self.path = path
+
+        self.blocking = blocking
+
+        self.ref_count = 1
 
     @staticmethod
     def _unsupported_error(operation: str) -> SystemOperationFailed:
@@ -38,10 +44,11 @@ class FdEntry:
         pass
 
 
-@dataclass
-class FileEntry(FdEntry):
-    real_fd: int
-    path: str
+class RegularFileDescription(OpenFileDescription):
+    def __init__(self, real_fd: int, path: str):
+        super().__init__(path)
+
+        self.real_fd = real_fd
 
     def read(self, size: int) -> bytes:
         return os.read(self.real_fd, size)
@@ -59,15 +66,15 @@ class FileEntry(FdEntry):
             pass
 
 
-@dataclass
-class DirEntry(FdEntry):
-    path: str
+class DirectoryDescription(OpenFileDescription):
+    pass
 
 
-@dataclass
-class DeviceEntry(FdEntry):
-    device: DeviceFile
-    path: str
+class DeviceDescription(OpenFileDescription):
+    def __init__(self, device: DeviceFile, path: str):
+        super().__init__(path)
+
+        self.device = device
 
     def read(self, size: int) -> bytes:
         if not self.device.readable():
@@ -96,16 +103,20 @@ class DeviceEntry(FdEntry):
         return self.device.seek(offset, whence)
 
 
-@dataclass
-class SocketEntry(FdEntry):
-    sock: Optional[socket.socket] = None
-    family: int = 0
-    path: str = ""
+class SocketDescription(OpenFileDescription):
+    def __init__(
+        self,
+        sock: Optional[socket.socket] = None,
+        family: int = 0,
+        blocking: bool = True,
+    ):
+        super().__init__(blocking=blocking)
 
-    blocking: bool = True
+        self.sock = sock
+        self.family = family
 
-    recv_timeout: Optional[float] = None
-    send_timeout: Optional[float] = None
+        self.recv_timeout: Optional[float] = None
+        self.send_timeout: Optional[float] = None
 
     @property
     def inner_sock(self) -> socket.socket:

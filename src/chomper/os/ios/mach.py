@@ -427,10 +427,10 @@ class MachMsgHandler:
         thread_act_list = [thread_act]
 
         count = len(thread_act_list)
-        address = self.emu.create_buffer(4 * count)
+        thread_acts_addr = self.emu.create_buffer(4 * count)
 
         self.emu.write_array(
-            address,
+            thread_acts_addr,
             thread_act_list,
             size=4,
         )
@@ -449,7 +449,7 @@ class MachMsgHandler:
         )
 
         descriptor = MachMsgOolPortsDescriptor(
-            address=address,
+            address=thread_acts_addr,
             deallocate=0,
             copy=0,
             disposition=const.MACH_MSG_TYPE_MOVE_SEND,

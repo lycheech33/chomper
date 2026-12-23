@@ -15,3 +15,4 @@ class SyscallError(Enum):
     ENOATTR = 11
     EAGAIN = 12
     ERANGE = 13
+    EPIPE = 14

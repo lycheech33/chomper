@@ -1,8 +1,5 @@
-from dataclasses import dataclass
-
-from chomper.os.posix.file import FdEntry
+from chomper.os.posix.file import OpenFileDescription
 
 
-@dataclass
-class KQueueEntry(FdEntry):
-    path: str = ""
+class KQueueDescription(OpenFileDescription):
+    """Kernel event queue."""
