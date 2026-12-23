@@ -39,6 +39,7 @@ SYSCALL_ERRORS = {
     SyscallError.ETIMEDOUT: (const.ETIMEDOUT, "ETIMEDOUT"),
     SyscallError.ENOATTR: (const.ENOATTR, "ENOATTR"),
     SyscallError.EAGAIN: (const.EAGAIN, "EAGAIN"),
+    SyscallError.EPIPE: (const.EPIPE, "EPIPE"),
     SyscallError.ERANGE: (const.ERANGE, "ERANGE"),
 }
 
@@ -283,6 +284,7 @@ SYSCALL_NAMES = {
     const.MACH_TIMEBASE_INFO_TRAP: "MACH_TIMEBASE_INFO_TRAP",
     const.MK_TIMER_CREATE_TRAP: "MK_TIMER_CREATE_TRAP",
     const.MK_TIMER_ARM: "MK_TIMER_ARM",
+    const.MK_TIMER_CANCEL_TRAP: "MK_TIMER_CANCEL_TRAP",
 }
 
 # Used by `getrlimit`
@@ -546,6 +548,7 @@ class IosSyscallHandler(BaseSyscallHandler):
             const.MACH_TIMEBASE_INFO_TRAP: self._handle_mach_timebase_info_trap,
             const.MK_TIMER_CREATE_TRAP: self._handle_mk_timer_create_trap,
             const.MK_TIMER_ARM: self._handle_mk_timer_arm,
+            const.MK_TIMER_CANCEL_TRAP: self._handle_mk_timer_cancel_trap,
         }
 
         self._names.update(SYSCALL_NAMES)
@@ -782,9 +785,15 @@ class IosSyscallHandler(BaseSyscallHandler):
 
         return self.emu.os.dup(fd)
 
-    @staticmethod
-    def _handle_sys_pipe():
-        return -1
+    def _handle_sys_pipe(self):
+        fds = self.emu.get_arg(0)
+
+        read_fd, write_fd = self.emu.os.pipe()
+
+        self.emu.write_s32(fds, read_fd)
+        self.emu.write_s32(fds + 4, write_fd)
+
+        return 0
 
     @staticmethod
     def _handle_sys_sigaction():
@@ -1678,10 +1687,10 @@ class IosSyscallHandler(BaseSyscallHandler):
     def _handle_sys_sendfile(self):
         fd = self.emu.get_arg(0)
         sock = self.emu.get_arg(1)
-        offset = self.emu.get_arg(2)
+        offset = to_signed(self.emu.get_arg(2), 8)
         length_ptr = self.emu.get_arg(3)
 
-        self.emu.os.sendfile(fd, sock, offset, length_ptr)
+        return self.emu.os.sendfile(fd, sock, offset, length_ptr)
 
     def _handle_sys_stat(self):
         path = self.emu.read_string(self.emu.get_arg(0))
@@ -2304,4 +2313,12 @@ class IosSyscallHandler(BaseSyscallHandler):
 
     @staticmethod
     def _handle_mk_timer_arm():
+        return 0
+
+    def _handle_mk_timer_cancel_trap(self):
+        result_time = self.emu.get_arg(1)
+
+        if result_time:
+            self.emu.write_u64(result_time, 0)
+
         return 0

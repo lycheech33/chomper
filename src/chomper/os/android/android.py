@@ -12,7 +12,7 @@ from chomper.loader import ELFLoader
 from chomper.os.posix import FileProperty, PosixOs
 from chomper.os.posix.device import NullDevice, RandomDevice, UrandomDevice
 from chomper.os.posix.error import SyscallError
-from chomper.os.posix.file import DirEntry
+from chomper.os.posix.file import DirectoryDescription
 from chomper.utils import log_call, struct_to_bytes
 
 from . import const
@@ -112,12 +112,12 @@ class AndroidOs(PosixOs):
 
     @log_call
     def getdents(self, fd: int) -> Optional[bytes]:
-        entry = self._get_fd_entry(fd)
+        description = self._get_file_description(fd)
 
-        if not isinstance(entry, DirEntry):
+        if not isinstance(description, DirectoryDescription):
             raise SystemOperationFailed(f"Not a directory: {fd}", SyscallError.ENOTDIR)
 
-        real_path = self._get_real_path(entry.path)
+        real_path = self._get_real_path(description.path)
 
         if fd in self._dir_read_offset:
             offset = self._dir_read_offset[fd]
@@ -134,40 +134,40 @@ class AndroidOs(PosixOs):
         self._dir_read_offset[fd] = offset + 1
 
         # On 64-bit architectures, dirent and linux_dirent64 are the same.
-        st = Dirent(
+        dirent = Dirent(
             d_ino=dir_entry.inode(),
             d_seekoff=0,
             d_reclen=ctypes.sizeof(Dirent),
             d_type=(4 if dir_entry.is_dir() else 0),
             d_name=dir_entry.name.encode("utf-8"),
         )
-        return struct_to_bytes(st)
+        return struct_to_bytes(dirent)
 
     @log_call
     def clock_gettime(self) -> bytes:
         time_ns = time.time_ns()
-        st = Timespec.from_time_ns(time_ns)
-        return struct_to_bytes(st)
+        ts = Timespec.from_time_ns(time_ns)
+        return struct_to_bytes(ts)
 
     @log_call
     def clock_getres(self) -> bytes:
-        st = Timespec(
+        ts = Timespec(
             tv_sec=0,
             tv_nsec=1,
         )
-        return struct_to_bytes(st)
+        return struct_to_bytes(ts)
 
     def _setup_tls(self):
         """Initialize thread local storage (TLS)."""
         if self.emu.arch == arm64_arch:
-            thread_ptr = self.emu.create_buffer(0x18)
-            errno_ptr = self.emu.create_buffer(0x4)
+            thread_addr = self.emu.create_buffer(0x18)
+            errno_addr = self.emu.create_buffer(0x4)
 
-            self.emu.write_u32(thread_ptr + 0x10, self.gettid())
-            self.emu.write_u32(thread_ptr + 0x14, self.getpid())
+            self.emu.write_u32(thread_addr + 0x10, self.gettid())
+            self.emu.write_u32(thread_addr + 0x14, self.getpid())
 
-            self.emu.write_pointer(TLS_ADDRESS + 0x8, thread_ptr)
-            self.emu.write_pointer(TLS_ADDRESS + 0x10, errno_ptr)
+            self.emu.write_pointer(TLS_ADDRESS + 0x8, thread_addr)
+            self.emu.write_pointer(TLS_ADDRESS + 0x10, errno_addr)
 
     def _setup_file_properties(self):
         """Initialize file properties."""
@@ -232,12 +232,12 @@ class AndroidOs(PosixOs):
         self.emu.write_pointer(stderr.address, stderr_fp)
 
     def _setup_environ(self):
-        """Initialize global variable `environ`."""
-        environ_buf = self.emu.create_buffer(8)
-        self.emu.write_pointer(environ_buf, self._create_environ(ENVIRON_VARIABLES))
+        """Initialize global symbol `environ`."""
+        environ_ptr = self.emu.create_buffer(8)
+        self.emu.write_pointer(environ_ptr, self._create_environ(ENVIRON_VARIABLES))
 
         environ = self.emu.get_symbol("environ")
-        self.emu.write_pointer(environ.address, environ_buf)
+        self.emu.write_pointer(environ.address, environ_ptr)
 
     def initialize(self):
         # Setup hooks

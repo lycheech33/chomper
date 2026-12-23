@@ -21,7 +21,13 @@ from chomper.loader import MachoLoader, Module
 from chomper.os.posix import FileProperty, PosixOs
 from chomper.os.posix.device import NullDevice, RandomDevice, UrandomDevice
 from chomper.os.posix.error import SyscallError
-from chomper.os.posix.file import DeviceEntry, DirEntry, FdEntry, FileEntry, SocketEntry
+from chomper.os.posix.file import (
+    DeviceDescription,
+    DirectoryDescription,
+    OpenFileDescription,
+    RegularFileDescription,
+    SocketDescription,
+)
 from chomper.os.posix.handle import HandleManager
 from chomper.utils import (
     log_call,
@@ -33,7 +39,7 @@ from chomper.utils import (
 from . import const
 from .fixup import FixupContext, SystemModuleFixer
 from .hooks import get_hooks, hook_read_class
-from .kqueue import KQueueEntry
+from .kqueue import KQueueDescription
 from .mach import MachMsgHandler, MachPortEntry
 from .structs import (
     Attrlist,
@@ -392,15 +398,15 @@ class IosOs(PosixOs):
 
     @log_call
     def fstat64(self, fd: int) -> bytes:
-        entry = self._get_fd_entry(fd, FdEntry)
+        description = self._get_file_description(fd, OpenFileDescription)
 
-        if isinstance(entry, DirEntry):
-            return self.stat64(entry.path)
-        elif isinstance(entry, DeviceEntry):
-            st = Stat64.from_device(entry)
+        if isinstance(description, DirectoryDescription):
+            return self.stat64(description.path)
+        elif isinstance(description, DeviceDescription):
+            st = Stat64.from_device(description)
             return struct_to_bytes(st)
-        elif isinstance(entry, FileEntry):
-            st = Stat64.from_stat_result(os.fstat(entry.real_fd))
+        elif isinstance(description, RegularFileDescription):
+            st = Stat64.from_stat_result(os.fstat(description.real_fd))
             return struct_to_bytes(st)
         else:
             return b""
@@ -583,9 +589,9 @@ class IosOs(PosixOs):
 
     @log_call
     def fgetattrlist(self, fd: int, alist_ptr: int, buf: int, buf_size: int) -> int:
-        entry = self._get_fd_entry(fd)
+        description = self._get_file_description(fd)
 
-        self._getattrlist(entry.path, alist_ptr, buf, buf_size)
+        self._getattrlist(description.path, alist_ptr, buf, buf_size)
 
         return 0
 
@@ -616,9 +622,9 @@ class IosOs(PosixOs):
 
     @log_call
     def fsetattrlist(self, fd: int, alist_ptr: int, buf: int) -> int:
-        entry = self._get_fd_entry(fd)
+        description = self._get_file_description(fd)
 
-        return self._setattrlistat(entry.path, alist_ptr, buf)
+        return self._setattrlistat(description.path, alist_ptr, buf)
 
     @log_call
     def getattrlistbulk(
@@ -629,7 +635,7 @@ class IosOs(PosixOs):
         buf_size: int,
         options: int,
     ) -> int:
-        entry = self._get_fd_entry(fd, DirEntry)
+        description = self._get_file_description(fd, DirectoryDescription)
 
         alist = read_struct(self.emu, alist_ptr, Attrlist)
         required = const.ATTR_CMN_NAME | const.ATTR_CMN_RETURNED_ATTRS
@@ -637,7 +643,7 @@ class IosOs(PosixOs):
         if alist.volattr or (alist.commonattr & required) != required:
             raise SystemOperationFailed("Invalid attribute list", SyscallError.EINVAL)
 
-        real_path = self._get_real_path(entry.path)
+        real_path = self._get_real_path(description.path)
         dir_entries = list(os.scandir(real_path))
 
         offset = self._dir_offsets.get(fd, 0)
@@ -646,7 +652,7 @@ class IosOs(PosixOs):
         count = 0
 
         while offset < len(dir_entries):
-            child = f"{entry.path.rstrip('/')}/{dir_entries[offset].name}"
+            child = f"{description.path.rstrip('/')}/{dir_entries[offset].name}"
             remaining = buf_size - buf_used
 
             try:
@@ -677,12 +683,12 @@ class IosOs(PosixOs):
 
     @log_call
     def getdirentries(self, fd: int, offset: int) -> Optional[bytes]:
-        entry = self._get_fd_entry(fd)
+        description = self._get_file_description(fd)
 
-        if not isinstance(entry, DirEntry):
+        if not isinstance(description, DirectoryDescription):
             raise SystemOperationFailed(f"Not a directory: {fd}", SyscallError.ENOTDIR)
 
-        real_path = self._get_real_path(entry.path)
+        real_path = self._get_real_path(description.path)
 
         dir_entries = list(os.scandir(real_path))
         if offset >= len(dir_entries):
@@ -691,7 +697,7 @@ class IosOs(PosixOs):
         dir_entry = dir_entries[offset]
         name = dir_entry.name.encode("utf-8")
 
-        st = Dirent(
+        dirent = Dirent(
             d_ino=dir_entry.inode(),
             d_seekoff=0,
             d_reclen=ctypes.sizeof(Dirent),
@@ -699,7 +705,7 @@ class IosOs(PosixOs):
             d_type=(4 if dir_entry.is_dir() else 0),
             d_name=name,
         )
-        return struct_to_bytes(st)
+        return struct_to_bytes(dirent)
 
     def _close(self, fd: int):
         self._dir_offsets.pop(fd, None)
@@ -732,7 +738,7 @@ class IosOs(PosixOs):
         dst_dir_fd: int,
         dst_path: str,
     ):
-        src_path = self._get_fd_entry(src_fd).path
+        src_path = self._get_file_description(src_fd).path
         dst_path = self._resolve_dir_fd(dst_dir_fd, dst_path)
 
         self._clonefile(src_path, dst_path)
@@ -769,30 +775,39 @@ class IosOs(PosixOs):
             self._rename(old, new)
 
     @log_call
-    def sendfile(self, fd: int, sock: int, offset: int, length_ptr: int):
-        entry = self._get_fd_entry(sock, SocketEntry)
+    def sendfile(self, fd: int, sock: int, offset: int, length_ptr: int) -> int:
+        if offset < 0 or not length_ptr:
+            raise SystemOperationFailed("Invalid argument", SyscallError.EINVAL)
+
+        description = self._get_file_description(sock, SocketDescription)
         length = self.emu.read_s64(length_ptr)
 
         sent = 0
         chunk = 4096
 
-        while not length or sent < length:
-            if length:
-                remaining = length - sent
-                if chunk > remaining:
-                    chunk = remaining
+        try:
+            while not length or sent < length:
+                if length:
+                    remaining = length - sent
+                    if chunk > remaining:
+                        chunk = remaining
 
-            data = self._pread(fd, chunk, offset + sent)
-            if not data:
-                break
+                data = self._pread(fd, chunk, offset + sent)
+                if not data:
+                    break
 
-            off = 0
+                off = 0
 
-            while off < len(data):
-                off += entry.inner_sock.send(data[off:])
-                self.emu.write_s64(length_ptr, sent + off)
+                while off < len(data):
+                    written = description.write(data[off:])
+                    if not written:
+                        raise SystemOperationFailed("Broken pipe", SyscallError.EPIPE)
+                    off += written
+                    sent += written
+        finally:
+            self.emu.write_s64(length_ptr, sent)
 
-            sent += off
+        return 0
 
     @log_call
     def access_extended(self, entries: int, size: int, results: int) -> int:
@@ -823,7 +838,7 @@ class IosOs(PosixOs):
 
     @log_call
     def kqueue(self) -> int:
-        return self._new_fd(KQueueEntry())
+        return self._new_fd(KQueueDescription())
 
     @log_call
     def kevent(
@@ -835,7 +850,7 @@ class IosOs(PosixOs):
         n_event: int,
         timeout: int,
     ) -> int:
-        self._get_fd_entry(kq, KQueueEntry)
+        self._get_file_description(kq, KQueueDescription)
 
         change_list = []
         event_list = []
@@ -918,9 +933,9 @@ class IosOs(PosixOs):
         position: int,
         options: int,
     ) -> int:
-        entry = self._get_fd_entry(fd)
+        description = self._get_file_description(fd)
 
-        return self._getxattr(entry.path, name, value, size, position, options)
+        return self._getxattr(description.path, name, value, size, position, options)
 
     @log_call
     def pathconf(self, path: str, name: int) -> int:
@@ -1001,28 +1016,28 @@ class IosOs(PosixOs):
         dyld_all_images = self.emu.get_symbol("__ZN5dyld310gAllImagesE")
 
         # dyld3::closure::ContainerTypedBytes::findAttributePayload()
-        attribute_payload_ptr = self.emu.create_buffer(8)
+        attribute_payload_addr = self.emu.create_buffer(8)
 
-        self.emu.write_u32(attribute_payload_ptr, 2**10)
-        self.emu.write_u8(attribute_payload_ptr + 4, 0x20)
+        self.emu.write_u32(attribute_payload_addr, 2**10)
+        self.emu.write_u8(attribute_payload_addr + 4, 0x20)
 
-        self.emu.write_pointer(dyld_all_images.address, attribute_payload_ptr)
+        self.emu.write_pointer(dyld_all_images.address, attribute_payload_addr)
 
         # dyld3::AllImages::platform()
-        platform_ptr = self.emu.create_buffer(0x144)
-        self.emu.write_u32(platform_ptr + 0x140, 2)
+        platform_addr = self.emu.create_buffer(0x144)
+        self.emu.write_u32(platform_addr + 0x140, 2)
 
-        self.emu.write_pointer(dyld_all_images.address + 0x50, platform_ptr)
+        self.emu.write_pointer(dyld_all_images.address + 0x50, platform_addr)
 
         # environ
         environ_pointer = self.emu.get_symbol("_environ_pointer")
         environ_value = self.emu.read_pointer(environ_pointer.address)
 
-        environ_buf = self.emu.create_buffer(8)
-        self.emu.write_pointer(environ_buf, environ_value)
+        environ_ptr = self.emu.create_buffer(8)
+        self.emu.write_pointer(environ_ptr, environ_value)
 
         environ = self.emu.get_symbol("_environ")
-        self.emu.write_pointer(environ.address, environ_buf)
+        self.emu.write_pointer(environ.address, environ_ptr)
 
         self.emu.call_symbol("_tlv_initializer")
 
@@ -1190,17 +1205,17 @@ class IosOs(PosixOs):
         if not self.emu.find_module("libobjc.A.dylib"):
             return
 
-        mach_header_ptr = module.macho_info.image_header
+        mach_header_addr = module.macho_info.image_header
         mach_header_ptrs = self.emu.create_buffer(self.emu.arch.addr_size)
 
         mh_execute_header_pointer = self.emu.get_symbol("__mh_execute_header_pointer")
 
-        self.emu.write_pointer(mach_header_ptrs, mach_header_ptr)
-        self.emu.write_pointer(mh_execute_header_pointer.address, mach_header_ptr)
+        self.emu.write_pointer(mach_header_ptrs, mach_header_addr)
+        self.emu.write_pointer(mh_execute_header_pointer.address, mach_header_addr)
 
         try:
             self.emu.call_symbol("_map_images", 1, 0, mach_header_ptrs)
-            self.emu.call_symbol("_load_images", 0, mach_header_ptr)
+            self.emu.call_symbol("_load_images", 0, mach_header_addr)
         except (EmulatorCrashed, ObjCUnrecognizedSelector):
             self.emu.logger.warning("Initialize Objective-C failed.")
 

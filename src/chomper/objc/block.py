@@ -103,13 +103,13 @@ class ObjcBlock:
 
     def _create_block_desc(self, block_size: int) -> int:
         """Create `Block_descriptor` struct."""
-        st = BlockDescriptor(
+        block_descriptor = BlockDescriptor(
             reserved=0,
             block_size=block_size,
         )
 
-        desc = self.emu.create_buffer(ctypes.sizeof(st))
-        self.emu.write_bytes(desc, struct_to_bytes(st))
+        desc = self.emu.create_buffer(ctypes.sizeof(block_descriptor))
+        self.emu.write_bytes(desc, struct_to_bytes(block_descriptor))
 
         return desc
 
@@ -118,7 +118,7 @@ class ObjcBlock:
     ) -> int:
         """Create `Block_layout` struct."""
         global_block = self.emu.get_symbol("__NSConcreteGlobalBlock")
-        st = BlockLayout(
+        block_layout = BlockLayout(
             isa=global_block.address,
             flags=0x50000000,
             reserved=0,
@@ -127,7 +127,7 @@ class ObjcBlock:
         )
 
         layout = self.emu.create_buffer(self._size)
-        self.emu.write_bytes(layout, struct_to_bytes(st))
+        self.emu.write_bytes(layout, struct_to_bytes(block_layout))
 
         for index, var in enumerate(variables):
             self.emu.write_u64(layout + 0x20 + index * 0x8, var)
